@@ -1,0 +1,34 @@
+{
+  "name": "@eluvixos/eluvix-core",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./secretary-types": {
+      "types": "./dist/secretary-types.d.ts",
+      "default": "./dist/secretary-types.js"
+    },
+    "./router-client": {
+      "types": "./dist/router-client.d.ts",
+      "default": "./dist/router-client.js"
+    },
+    "./billama-client": {
+      "types": "./dist/billama-client.d.ts",
+      "default": "./dist/billama-client.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.0"
+  }
+}

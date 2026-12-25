@@ -1,0 +1,15 @@
+{
+  "name": "eluvix",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Eluvix — Sovereign Personal & Executive AI (Scope Manifests, 3-Layer Memory Core, Briefings, Smart Calendar & Delegations)",
+  "packageManager": "pnpm@11.24.0",
+  "scripts": {
+    "build": "pnpm --filter @eluvixos/eluvix-core build && pnpm --filter @eluvixos/web build",
+    "test": "pnpm --filter @eluvixos/eluvix-core test",
+    "dev": "pnpm --filter @eluvixos/eluvix-core build && pnpm --filter @eluvixos/web dev"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  }
+}
