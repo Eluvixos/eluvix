@@ -377,10 +377,34 @@ export class PostgresRlsStorageAdapter {
   readonly mode = 'postgres-rls' as const;
   readonly tenantId: string;
   private readonly client: PostgresQueryClient;
+  private readonly dek: Buffer | null;
 
-  constructor(input: { tenantId: string; client: PostgresQueryClient }) {
+  constructor(input: { tenantId: string; client: PostgresQueryClient; dek?: Buffer | null }) {
     this.tenantId = input.tenantId.toLowerCase();
     this.client = input.client;
+    this.dek = input.dek ?? null;
+  }
+
+  encryptField(scope: string, column: string, plaintext: string): string {
+    if (!this.dek || !shouldEncryptScope(scope)) return plaintext;
+    return encryptScopedField({
+      plaintext,
+      dek: this.dek,
+      tenantId: this.tenantId,
+      scope,
+      column,
+    });
+  }
+
+  decryptField(scope: string, column: string, value: string): string {
+    if (!this.dek) return value;
+    return decryptScopedField({
+      ciphertext: value,
+      dek: this.dek,
+      tenantId: this.tenantId,
+      scope,
+      column,
+    });
   }
 
   async ensureSchema(): Promise<void> {
@@ -401,5 +425,155 @@ export class PostgresRlsStorageAdapter {
       await this.client.query('ROLLBACK').catch(() => {});
       throw err;
     }
+  }
+
+  async storeEncryptedNote(input: {
+    id: string;
+    ownerId: string;
+    scope: string;
+    source: string;
+    text: string;
+    metadata?: Record<string, unknown>;
+    capturedAt?: string;
+  }): Promise<void> {
+    const capturedAt = input.capturedAt ?? new Date().toISOString();
+    const encText = this.encryptField(input.scope, 'text', input.text);
+    const encMeta = this.encryptField(input.scope, 'metadata_json', JSON.stringify(input.metadata ?? {}));
+    await this.withTenantTransaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO secretary_episodic (
+           tenant_id, id, owner_id, scope, source, sensitivity, text, metadata_json, captured_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           text = EXCLUDED.text,
+           metadata_json = EXCLUDED.metadata_json,
+           captured_at = EXCLUDED.captured_at`,
+        [
+          this.tenantId,
+          input.id,
+          input.ownerId,
+          input.scope,
+          input.source,
+          shouldEncryptScope(input.scope) ? 'private' : 'personal',
+          encText,
+          encMeta,
+          capturedAt,
+        ]
+      );
+    });
+  }
+
+  async readEncryptedNotes(input: {
+    ownerId: string;
+    scope?: string;
+    limit?: number;
+  }): Promise<Array<{
+    id: string;
+    ownerId: string;
+    scope: string;
+    source: string;
+    text: string;
+    metadata: Record<string, unknown>;
+    capturedAt: string;
+  }>> {
+    const limit = Math.max(1, Math.min(500, input.limit ?? 50));
+    return this.withTenantTransaction(async (tx) => {
+      const res = input.scope
+        ? await tx.query(
+            `SELECT id, owner_id, scope, source, text, metadata_json, captured_at
+             FROM secretary_episodic
+             WHERE owner_id = $1 AND scope = $2
+             ORDER BY captured_at DESC LIMIT $3`,
+            [input.ownerId, input.scope, limit]
+          )
+        : await tx.query(
+            `SELECT id, owner_id, scope, source, text, metadata_json, captured_at
+             FROM secretary_episodic
+             WHERE owner_id = $1
+             ORDER BY captured_at DESC LIMIT $2`,
+            [input.ownerId, limit]
+          );
+      return res.rows.map((row: any) => {
+        const scope = String(row.scope);
+        const text = this.decryptField(scope, 'text', String(row.text ?? ''));
+        let metadata: Record<string, unknown> = {};
+        try {
+          metadata = JSON.parse(this.decryptField(scope, 'metadata_json', String(row.metadata_json ?? '{}')));
+        } catch {
+          metadata = {};
+        }
+        return {
+          id: String(row.id),
+          ownerId: String(row.owner_id),
+          scope,
+          source: String(row.source),
+          text,
+          metadata,
+          capturedAt: String(row.captured_at),
+        };
+      });
+    });
+  }
+
+  async putMemoryEmbedding(input: {
+    episodicId: string;
+    ownerId: string;
+    scope: string;
+    providerId: string;
+    vector: number[];
+  }): Promise<void> {
+    const vecLiteral = `[${input.vector.map((v) => (Number.isFinite(v) ? v : 0)).join(',')}]`;
+    await this.withTenantTransaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO secretary_memory_embeddings (
+           tenant_id, episodic_id, owner_id, scope, provider_id, dimension, embedding
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7::vector)
+         ON CONFLICT (tenant_id, episodic_id, provider_id) DO UPDATE SET
+           dimension = EXCLUDED.dimension,
+           embedding = EXCLUDED.embedding`,
+        [
+          this.tenantId,
+          input.episodicId,
+          input.ownerId,
+          input.scope,
+          input.providerId,
+          input.vector.length,
+          vecLiteral,
+        ]
+      );
+    });
+  }
+
+  async querySimilarEmbeddings(input: {
+    ownerId: string;
+    scopes: string[];
+    queryVector: number[];
+    providerId?: string;
+    limit?: number;
+  }): Promise<Array<{ episodicId: string; scope: string; similarity: number }>> {
+    if (input.scopes.length === 0 || input.queryVector.length === 0) return [];
+    const limit = Math.max(1, Math.min(200, input.limit ?? 20));
+    const vecLiteral = `[${input.queryVector.map((v) => (Number.isFinite(v) ? v : 0)).join(',')}]`;
+    return this.withTenantTransaction(async (tx) => {
+      const params: unknown[] = [vecLiteral, input.ownerId, input.scopes];
+      let providerClause = '';
+      if (input.providerId) {
+        providerClause = ' AND provider_id = $4';
+        params.push(input.providerId);
+      }
+      const res = await tx.query(
+        `SELECT episodic_id, scope, 1 - (embedding <=> $1::vector) AS similarity
+         FROM secretary_memory_embeddings
+         WHERE owner_id = $2 AND scope = ANY($3::text[])${providerClause}
+         ORDER BY embedding <=> $1::vector ASC
+         LIMIT ${limit}`,
+        params
+      );
+      return res.rows.map((r: any) => ({
+        episodicId: String(r.episodic_id),
+        scope: String(r.scope),
+        similarity: Number(r.similarity ?? 0),
+      }));
+    });
   }
 }

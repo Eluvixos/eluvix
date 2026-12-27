@@ -24,6 +24,8 @@ export * from './personas.js';
 export * from './router-client.js';
 export * from './billama-client.js';
 export * from './ssrf-guard.js';
+export * from './pinned-fetch.js';
+export * from './secrets.js';
 export * from './guard.js';
 export * from './audit.js';
 export * from './db.js';

@@ -18,7 +18,10 @@ import { readCappedJson } from './fetch-policy.js';
 import { computeWebhookHmacSignature } from './webhooks.js';
 import type { ConnectorFetch } from './connectors.js';
 import type { BriefingSection } from './briefings.js';
-import { captureEpisodicBestEffort } from './secretary/memory-core.js';
+import { captureEpisodicBestEffort, type SecretaryMemoryCore } from './secretary/memory-core.js';
+import type { SqliteDb } from './db.js';
+import { matchStandingMandate } from './policy/standing-mandates.js';
+import { recordGraduationDecision } from './policy/shadow-graduation.js';
 
 export type ApprovalChannel = 'voice' | 'tap' | 'api';
 export const VOICE_APPROVABLE_KINDS = new Set([
@@ -41,6 +44,24 @@ export const NEVER_VOICE_KINDS = new Set([
   'spend',
   'close-delegation',
   'openproject-work-package',
+  'eluvixos-confirm-commit',
+  'eluvixos-revert-last-good',
+  'vigilante-quarantine-ip',
+  'k3s-rollout-restart',
+  'email-send-external',
+  'matrix-post-shared-room',
+  'vault-propose-doc-patch',
+  'fitdjinn-adjust-macro-targets',
+]);
+
+const HARD_MANDATE_BLOCKED_KINDS = new Set([
+  'email-send-external',
+  'github-merge-pr',
+  'merge',
+  'payment',
+  'deploy',
+  'delete',
+  'eluvixos-revert-last-good',
 ]);
 
 export interface ApprovalDecision {
@@ -723,11 +744,26 @@ export async function deliverApprovalWebhook(
   }
 }
 
+export type ApprovalWriteAdapter = (
+  payload: Record<string, unknown>
+) => Promise<Record<string, unknown>>;
+
 export interface ApprovalService {
   createApproval(
     userId: string,
     input: { kind: string; title: string; payload?: Record<string, unknown>; ttlHours?: number }
   ): PendingApproval;
+  evaluateOrCreateApproval(
+    userId: string,
+    input: {
+      kind: string;
+      title: string;
+      scope: string;
+      target: string;
+      payload?: Record<string, unknown>;
+      ttlHours?: number;
+    }
+  ): Promise<{ autoExecuted: boolean; approval: PendingApproval; mandateId?: string }>;
   listApprovals(userId: string, status?: string, limit?: number): PendingApproval[];
   getApproval(userId: string, id: string): PendingApproval;
   decideApproval(
@@ -743,6 +779,10 @@ export function createApprovalService(
     config?: ApprovalsConfig;
     now?: () => Date;
     fetchImpl?: ConnectorFetch;
+    tenantId?: string;
+    db?: SqliteDb;
+    memoryCore?: SecretaryMemoryCore;
+    writeAdapters?: Record<string, ApprovalWriteAdapter>;
     delegationService?: { createDelegation(input: any): Promise<any> };
     calendarService?: { completeReminder(userId: string, id: string): any };
     /** Audit sink; default recordAuditEvent. Failure is fatal. */
@@ -812,7 +852,16 @@ export function createApprovalService(
       };
       audit('approval.create', approval);
       store.put(approval);
-      captureEpisodicBestEffort({
+      const captureEpisodic = (capInput: { ownerId: string; scope: string; source: string; text: string }) => {
+        if (deps.memoryCore) {
+          try { deps.memoryCore.captureEpisodic(capInput); } catch (err) {
+            console.error('[Secretary] tenant episodic capture failed:', err);
+          }
+        } else {
+          captureEpisodicBestEffort(capInput);
+        }
+      };
+      captureEpisodic({
         ownerId: userId,
         scope: typeof payload.scope === 'string' ? payload.scope : 'personal',
         source: 'approval',
@@ -822,6 +871,73 @@ export function createApprovalService(
         void deliverApprovalWebhook(approval, deps.config, deps.fetchImpl).catch(() => {});
       }
       return approval;
+    },
+    async evaluateOrCreateApproval(userId, input) {
+      const kind = String(input.kind || '').trim().toLowerCase();
+      const scope = String(input.scope || 'personal').trim().toLowerCase();
+      const target = String(input.target || '*').trim();
+      const payload = { scope, target, ...(input.payload ?? {}) };
+
+      if (
+        deps.db &&
+        deps.tenantId &&
+        !HARD_MANDATE_BLOCKED_KINDS.has(kind) &&
+        !NEVER_VOICE_KINDS.has(kind)
+      ) {
+        const mandate = matchStandingMandate(
+          { tenantId: deps.tenantId, scope, actionKind: kind, target, now: now() },
+          deps.db
+        );
+        if (mandate) {
+          const dayPrefix = now().toISOString().slice(0, 10);
+          let dailyCount = 0;
+          try {
+            const row = deps.db
+              .prepare(
+                `SELECT COUNT(*) AS n FROM audit_events
+                 WHERE action = 'approval.auto_mandate_executed' AND timestamp LIKE ?`
+              )
+              .get(`${dayPrefix}%`) as { n?: number } | undefined;
+            dailyCount = Number(row?.n ?? 0);
+          } catch {
+            dailyCount = 0;
+          }
+          const adapter = deps.writeAdapters?.[kind];
+          if (dailyCount < mandate.maxDailyCount && adapter) {
+            const created = now();
+            const mergedPayload = { title: input.title, ...payload };
+            const result = await adapter(mergedPayload);
+            const autoApproval: PendingApproval = {
+              id: `apr_${crypto.randomBytes(8).toString('hex')}`,
+              userId,
+              kind,
+              title: input.title,
+              payload,
+              payloadHash: approvalPayloadHash(payload),
+              status: 'executed',
+              channel: 'api',
+              decidedAt: created.toISOString(),
+              result,
+              expiresAt: created.toISOString(),
+              createdAt: created.toISOString(),
+            };
+            audit('approval.auto_mandate_executed', autoApproval, {
+              mandateId: mandate.id,
+              target,
+            });
+            store.put(autoApproval);
+            return { autoExecuted: true, approval: autoApproval, mandateId: mandate.id };
+          }
+        }
+      }
+
+      const approval = this.createApproval(userId, {
+        kind,
+        title: input.title,
+        payload,
+        ttlHours: input.ttlHours,
+      });
+      return { autoExecuted: false, approval };
     },
     listApprovals(userId, status, limit = 20) {
       return store
@@ -875,7 +991,10 @@ export function createApprovalService(
         const cfg = deps.config ?? {};
         const mergedPayload = { title: approval.title, ...approval.payload };
         let executor: (() => Promise<Record<string, unknown>>) | null = null;
-        if (approval.kind === 'file-issue') {
+        const pluginAdapter = deps.writeAdapters?.[approval.kind];
+        if (pluginAdapter) {
+          executor = () => pluginAdapter(mergedPayload);
+        } else if (approval.kind === 'file-issue') {
           executor = () => executeGithubFileIssue(mergedPayload, cfg, deps.fetchImpl);
         } else if (approval.kind === 'github-merge-pr') {
           executor = () => executeGithubMergePr(mergedPayload, cfg, deps.fetchImpl);
@@ -902,12 +1021,42 @@ export function createApprovalService(
           }
         }
       }
-      captureEpisodicBestEffort({
+      if (deps.db && deps.tenantId) {
+        try {
+          recordGraduationDecision({
+            tenantId: deps.tenantId,
+            ownerId: userId,
+            scope: String(approval.payload.scope || 'personal'),
+            actionKind: approval.kind,
+            targetPattern: String(
+              approval.payload.targetPattern ||
+                approval.payload.repo ||
+                approval.payload.host ||
+                approval.payload.target ||
+                '*'
+            ),
+            outcome: input.decision === 'approved' ? 'approved' : 'rejected',
+            db: deps.db,
+            memoryCore: deps.memoryCore,
+            now: now(),
+          });
+        } catch (err) {
+          console.error('[Secretary] shadow graduation update failed:', err);
+        }
+      }
+      const capPayload = {
         ownerId: userId,
         scope: typeof approval.payload.scope === 'string' ? approval.payload.scope : 'personal',
         source: 'approval',
         text: `Approval ${approval.status} via ${input.channel} (${approval.kind}): ${approval.title} [${approval.id}]`,
-      });
+      };
+      if (deps.memoryCore) {
+        try { deps.memoryCore.captureEpisodic(capPayload); } catch (err) {
+          console.error('[Secretary] tenant episodic capture failed:', err);
+        }
+      } else {
+        captureEpisodicBestEffort(capPayload);
+      }
       return approval;
     },
   };

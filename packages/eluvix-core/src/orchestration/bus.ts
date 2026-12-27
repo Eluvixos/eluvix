@@ -151,4 +151,69 @@ export class OrchestrationBus {
       updatedAt: String(r.updated_at),
     }));
   }
+
+  async pollActiveWorkOrders(tenantId: string): Promise<{
+    polled: number;
+    newlyInReview: Array<{ order: WorkOrder; artifacts: WorkArtifact[]; tokenUsage: WorkTokenUsage }>;
+  }> {
+    const cleanTenant = tenantId.toLowerCase();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM work_orders WHERE tenant_id = ? AND status IN ('queued','running') ORDER BY updated_at ASC LIMIT 25`
+      )
+      .all(cleanTenant) as any[];
+    const newlyInReview: Array<{ order: WorkOrder; artifacts: WorkArtifact[]; tokenUsage: WorkTokenUsage }> = [];
+    let polled = 0;
+
+    for (const r of rows) {
+      const driver = this.drivers.get(r.backend as OrchestratorBackendKind);
+      if (!driver || !r.external_id) continue;
+      polled += 1;
+      try {
+        const inspected = await driver.inspect(String(r.external_id), cleanTenant);
+        const now = new Date().toISOString();
+        this.db
+          .prepare(
+            `UPDATE work_orders
+                SET status = ?, artifacts_json = ?, token_usage_json = ?, updated_at = ?
+              WHERE id = ? AND tenant_id = ?`
+          )
+          .run(
+            inspected.status,
+            JSON.stringify(inspected.artifacts ?? []),
+            JSON.stringify(inspected.tokenUsage ?? { localTokens: 0, cloudTokens: 0, cloudCostUsd: 0 }),
+            now,
+            String(r.id),
+            cleanTenant
+          );
+        const nextStatus = String(inspected.status);
+        if (nextStatus === 'in_review' || nextStatus === 'completed' || nextStatus === 'needs_review') {
+          if (r.status !== nextStatus) {
+            const order: WorkOrder = {
+              id: String(r.id),
+              tenantId: cleanTenant,
+              parentManifestId: String(r.parent_manifest_id),
+              childManifest: JSON.parse(String(r.child_manifest_json)),
+              backend: r.backend as OrchestratorBackendKind,
+              persona: String(r.persona),
+              title: String(r.title),
+              objective: String(r.objective),
+              targetRepo: r.target_repo ? String(r.target_repo) : undefined,
+              companyId: r.company_id ? String(r.company_id) : undefined,
+              tokenomicsPolicy: JSON.parse(String(r.tokenomics_json || '{"defaultStepTier":"simple","maxCloudSpendUsd":1,"onBudgetExhausted":"fallback-local-sovereign"}')),
+            };
+            newlyInReview.push({
+              order,
+              artifacts: inspected.artifacts ?? [],
+              tokenUsage: inspected.tokenUsage ?? { localTokens: 0, cloudTokens: 0, cloudCostUsd: 0 },
+            });
+          }
+        }
+      } catch {
+        // Keep order active if remote backend is temporarily unreachable.
+      }
+    }
+
+    return { polled, newlyInReview };
+  }
 }

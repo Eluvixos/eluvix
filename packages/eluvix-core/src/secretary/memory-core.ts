@@ -27,6 +27,13 @@ import {
   ensureSecretaryMemorySchema,
   secretaryMemoryFtsAvailable,
 } from './memory-schema.js';
+import { isEncryptedField, shouldEncryptScope } from '../storage/envelope.js';
+import type { BrainStorageAdapter } from '../storage/adapter.js';
+import { cosineSimilarityF32, rrfFuseRankings } from './embeddings.js';
+import {
+  evaluateSemanticConfidenceTier,
+  registerSemanticUndoToken,
+} from '../policy/confidence-tiering.js';
 
 export type MemoryChannel = 'tap' | 'voice' | 'api';
 export type SemanticStatus = 'candidate' | 'confirmed' | 'rejected' | 'superseded';
@@ -74,8 +81,11 @@ export interface SemanticFact {
   decayed: boolean;
   evidenceIds: string[];
   sensitiveCategory: SensitiveCategory | null;
-  /** Always true in Phase 1b: no auto-confirm code path is enabled. */
-  requiresTap: true;
+  /** True when explicit tap confirmation is required before promotion. */
+  requiresTap: boolean;
+  /** 7-day Undo token attached when auto-confirmed by confidence tiering. */
+  undoToken?: string;
+  undoExpiresAt?: string;
   status: SemanticStatus;
   firstSeen: string;
   lastSeen: string;
@@ -217,6 +227,12 @@ export function classifySensitiveCategory(input: {
 
 export interface SecretaryMemoryCoreOptions {
   db?: SqliteDb;
+  /** Optional tenant storage adapter enabling transparent AES-256-GCM field encryption & Float32 BLOB vectors. */
+  storage?: BrainStorageAdapter;
+  /** Optional local embedding hook for automatic vector indexing & 3-way RRF recall. */
+  embedder?: LocalEmbeddingHook;
+  /** Optional local semantic extractor hook invoked during extractSemanticCandidates(). */
+  extractor?: SemanticExtractorHook;
   guardConfig?: MemoryGateConfig;
   /** Audit sink; `false` disables (pure unit tests), default records. */
   audit?: false | ((event: {
@@ -246,6 +262,13 @@ export interface SecretaryMemoryCore {
     episodicId: string;
     hook: LocalEmbeddingHook;
   }): Promise<{ indexed: boolean; dimension: number }>;
+  indexPendingEmbeddings(ownerId: string, scope?: string, limit?: number): Promise<number>;
+  asAssemblerSource(input: {
+    ownerId: string;
+    scopes: string[];
+    query?: string;
+    limit?: number;
+  }): AssemblerSource;
   runRetention(input?: {
     ownerId?: string;
     retentionDaysByScope?: Record<string, number>;
@@ -420,6 +443,7 @@ export interface ProposeSemanticInput {
 export interface ExtractionResult {
   candidates: SemanticFact[];
   debriefEnqueued: number;
+  undoTokens?: Array<{ semanticId: string; undoToken: string; undoExpiresAt: string }>;
   extractorId: string;
   episodicScanned: number;
 }
@@ -492,6 +516,41 @@ export function createSecretaryMemoryCore(
     });
   };
   const gate = (text: string) => gateTextForMemory(text, options.guardConfig);
+  const storage = options.storage;
+  const encryptIfNeeded = (scope: string, column: string, plaintext: string): string => {
+    if (storage && shouldEncryptScope(scope)) {
+      return storage.encryptField(scope, column, plaintext);
+    }
+    return plaintext;
+  };
+  const decryptIfNeeded = (scope: string, column: string, value: string): string => {
+    if (storage && isEncryptedField(value)) {
+      try {
+        return storage.decryptField(scope, column, value);
+      } catch {
+        return value;
+      }
+    }
+    return value;
+  };
+
+  function getActiveUndoForSemantic(ownerId: string, semanticId: string): { undoToken: string; undoExpiresAt: string } | null {
+    try {
+      const row = db
+        .prepare(
+          `SELECT undo_token, expires_at FROM semantic_undo_tokens
+           WHERE owner_id = ? AND semantic_id = ? AND used_at IS NULL
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(ownerId, semanticId) as { undo_token?: string; expires_at?: string } | undefined;
+      if (row?.undo_token && row.expires_at && Date.parse(row.expires_at) > now().getTime()) {
+        return { undoToken: row.undo_token, undoExpiresAt: row.expires_at };
+      }
+    } catch {
+      // Undo table may not exist yet.
+    }
+    return null;
+  }
 
   function gateMetadata(metadata?: Record<string, unknown>): Record<string, unknown> {
     if (!metadata || typeof metadata !== 'object') return {};
@@ -509,42 +568,48 @@ export function createSecretaryMemoryCore(
   }
 
   function episodicFromRow(row: any): EpisodicRecord {
+    const scope = String(row.scope);
+    const rawMeta = row.metadata_json ? decryptIfNeeded(scope, 'metadata_json', String(row.metadata_json)) : '{}';
     let metadata: Record<string, unknown> = {};
     try {
-      metadata = row.metadata_json ? JSON.parse(row.metadata_json) : {};
+      metadata = rawMeta ? JSON.parse(rawMeta) : {};
     } catch { /* stored metadata is ours; tolerate corruption as empty */ }
     return {
       id: row.id,
       ownerId: row.owner_id,
-      scope: row.scope,
+      scope,
       manifestId: row.manifest_id ?? null,
       source: row.source,
       sensitivity: row.sensitivity,
-      text: row.text,
+      text: decryptIfNeeded(scope, 'text', String(row.text ?? '')),
       metadata,
       capturedAt: row.captured_at,
     };
   }
 
   function semanticFromRow(row: any, at: Date): SemanticFact {
+    const scope = String(row.scope);
     const ageDays = Math.max(0, (at.getTime() - Date.parse(row.last_seen)) / 86_400_000);
     const effective = Number(
       ((row.confidence ?? 0.5) * Math.pow(0.5, (Number.isFinite(ageDays) ? ageDays : 0) / DECAY_HALF_LIFE_DAYS)).toFixed(4)
     );
+    const status = row.status as SemanticStatus;
+    const undo = status === 'confirmed' ? getActiveUndoForSemantic(String(row.owner_id), String(row.id)) : null;
     return {
       id: row.id,
       ownerId: row.owner_id,
-      scope: row.scope,
+      scope,
       subject: row.subject,
       predicate: row.predicate,
-      object: row.object,
+      object: decryptIfNeeded(scope, 'object', String(row.object ?? '')),
       confidence: row.confidence,
       effectiveConfidence: effective,
       decayed: effective < DECAYED_BELOW,
       evidenceIds: parseJsonArray(row.evidence_ids_json),
       sensitiveCategory: row.sensitive_category ?? null,
-      requiresTap: true,
-      status: row.status,
+      requiresTap: status !== 'confirmed',
+      ...(undo ? { undoToken: undo.undoToken, undoExpiresAt: undo.undoExpiresAt } : {}),
+      status,
       firstSeen: row.first_seen,
       lastSeen: row.last_seen,
       validityFrom: row.validity_from ?? null,
@@ -553,12 +618,13 @@ export function createSecretaryMemoryCore(
   }
 
   function proceduralFromRow(row: any): ProceduralRule {
+    const scope = String(row.scope);
     return {
       id: row.id,
       ownerId: row.owner_id,
-      scope: row.scope,
+      scope,
       ruleKey: row.rule_key,
-      ruleText: row.rule_text,
+      ruleText: decryptIfNeeded(scope, 'rule_text', String(row.rule_text ?? '')),
       version: row.version,
       status: row.status,
       evidenceIds: parseJsonArray(row.evidence_ids_json),
@@ -611,16 +677,23 @@ export function createSecretaryMemoryCore(
       metadata: gateMetadata(input.metadata),
       capturedAt: input.capturedAt ?? at.toISOString(),
     };
+    const storedText = encryptIfNeeded(record.scope, 'text', record.text);
+    const storedMeta = encryptIfNeeded(record.scope, 'metadata_json', JSON.stringify(record.metadata));
     db.prepare(
       `INSERT INTO secretary_episodic
          (id, owner_id, scope, manifest_id, source, sensitivity, text, metadata_json, captured_at, legacy_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       record.id, record.ownerId, record.scope, record.manifestId, record.source,
-      record.sensitivity, record.text, JSON.stringify(record.metadata), record.capturedAt,
+      record.sensitivity, storedText, storedMeta, record.capturedAt,
       input.legacyId !== undefined && input.legacyId !== null ? String(input.legacyId) : null
     );
-    if (secretaryMemoryFtsAvailable(db)) {
+    // FTS5 zero-plaintext rule: NEVER index plaintext for ENCRYPTED_SCOPES or encrypted ciphertext.
+    if (
+      secretaryMemoryFtsAvailable(db) &&
+      !(storage && shouldEncryptScope(record.scope)) &&
+      !isEncryptedField(storedText)
+    ) {
       db.prepare(
         'INSERT INTO secretary_episodic_fts (episodic_id, owner_id, scope, text) VALUES (?, ?, ?, ?)'
       ).run(record.id, record.ownerId, record.scope, record.text);
@@ -729,17 +802,26 @@ export function createSecretaryMemoryCore(
       const scopeClause = scopes.length
         ? ` AND e.scope IN (${scopes.map(() => '?').join(',')})`
         : '';
+      const plainScopes = scopes.filter((s) => !(storage && shouldEncryptScope(s)));
+      const encScopes = scopes.filter((s) => Boolean(storage && shouldEncryptScope(s)));
+      const searchAllEncrypted = scopes.length === 0 && Boolean(storage);
       let scored: Array<EpisodicRecord & { score: number }> = [];
-      if (secretaryMemoryFtsAvailable(db)) {
+
+      // 1. Plaintext scopes use FTS5 BM25 when available.
+      if (secretaryMemoryFtsAvailable(db) && (plainScopes.length > 0 || scopes.length === 0)) {
+        const ftsScopes = scopes.length > 0 ? plainScopes : [];
+        const ftsScopeClause = ftsScopes.length
+          ? ` AND f.scope IN (${ftsScopes.map(() => '?').join(',')})`
+          : ` AND f.scope NOT IN ('health','family','personal')`;
         const match = tokens.map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ');
         try {
           const rows = db.prepare(
             `SELECT e.*, bm25(secretary_episodic_fts) AS bm25
                FROM secretary_episodic_fts f
                JOIN secretary_episodic e ON e.id = f.episodic_id
-              WHERE f.owner_id = ? AND secretary_episodic_fts MATCH ?${scopeClause.replaceAll('e.scope', 'f.scope')}
+              WHERE f.owner_id = ? AND secretary_episodic_fts MATCH ?${ftsScopeClause}
               ORDER BY bm25 ASC LIMIT ?`
-          ).all(ownerId, match, ...scopes, limit * 4) as any[];
+          ).all(ownerId, match, ...ftsScopes, limit * 4) as any[];
           scored = rows.map((row) => {
             const record = episodicFromRow(row);
             // bm25: more negative = better. Squash to (0,1), fuse recency.
@@ -750,12 +832,44 @@ export function createSecretaryMemoryCore(
           scored = [];
         }
       }
+
+      // 2. Encrypted scopes ALWAYS score in-memory over decrypted tenant rows (LIMIT 500) — never touch FTS5.
+      if (encScopes.length > 0 || searchAllEncrypted) {
+        const targetEncScopes = encScopes.length > 0 ? encScopes : ['health', 'family', 'personal'];
+        const encRows = db.prepare(
+          `SELECT * FROM secretary_episodic e
+            WHERE e.owner_id = ? AND e.scope IN (${targetEncScopes.map(() => '?').join(',')})
+            ORDER BY captured_at DESC LIMIT 500`
+        ).all(ownerId, ...targetEncScopes) as any[];
+        const encScored = encRows
+          .map((row) => {
+            const record = episodicFromRow(row);
+            const hay = record.text.toLowerCase();
+            let tf = 0;
+            let matched = 0;
+            for (const t of tokens) {
+              if (hay.includes(t)) {
+                matched += 1;
+                tf += Math.min(3, hay.split(t).length - 1);
+              }
+            }
+            if (matched === 0) return { ...record, score: 0 };
+            const bm25Approx = (matched / tokens.length) * 0.7 + (tf / (tf + 1.5)) * 0.3;
+            return {
+              ...record,
+              score: Number((0.7 * bm25Approx + 0.3 * recency(record.capturedAt)).toFixed(4)),
+            };
+          })
+          .filter((r) => r.score > 0);
+        scored = [...scored, ...encScored];
+      }
+
       if (scored.length === 0) {
         // FTS5 unavailable (or no match): token-overlap fallback over the
         // owner's partition only — never a cross-owner scan.
         const rows = db.prepare(
           `SELECT * FROM secretary_episodic e WHERE e.owner_id = ?${scopeClause}
-            ORDER BY captured_at DESC LIMIT 1000`
+            ORDER BY captured_at DESC LIMIT 500`
         ).all(ownerId, ...scopes) as any[];
         scored = rows
           .map((row) => {
@@ -769,7 +883,12 @@ export function createSecretaryMemoryCore(
           })
           .filter((r) => r.score > 0);
       }
-      return scored.sort((a, b) => b.score - a.score).slice(0, limit);
+      const dedup = new Map<string, EpisodicRecord & { score: number }>();
+      for (const item of scored) {
+        const prev = dedup.get(item.id);
+        if (!prev || item.score > prev.score) dedup.set(item.id, item);
+      }
+      return [...dedup.values()].sort((a, b) => b.score - a.score).slice(0, limit);
     },
 
     async indexEpisodicEmbedding(input) {
@@ -778,7 +897,8 @@ export function createSecretaryMemoryCore(
         'SELECT * FROM secretary_episodic WHERE id = ? AND owner_id = ?'
       ).get(input.episodicId, ownerId) as any;
       if (!row) throw new MemoryCoreError('not_found', 'Episodic record not found for owner.');
-      const [vector] = await input.hook.embed([row.text]);
+      const decryptedText = decryptIfNeeded(String(row.scope), 'text', String(row.text ?? ''));
+      const [vector] = await input.hook.embed([decryptedText]);
       const stillThere = db.prepare(
         'SELECT id FROM secretary_episodic WHERE id = ? AND owner_id = ?'
       ).get(input.episodicId, ownerId);
@@ -787,6 +907,16 @@ export function createSecretaryMemoryCore(
       }
       if (!Array.isArray(vector) || vector.length === 0 || vector.some((v) => !Number.isFinite(v))) {
         throw new MemoryCoreError('invalid_input', 'Embedding hook returned an invalid vector.');
+      }
+      if (storage) {
+        storage.putMemoryEmbedding({
+          episodicId: row.id,
+          ownerId,
+          scope: String(row.scope),
+          providerId: input.hook.id,
+          vector,
+        });
+        return { indexed: true, dimension: vector.length };
       }
       // Single-statement insert guarded by episode existence: a forget
       // landing between the recheck and the insert (another process)
@@ -805,44 +935,186 @@ export function createSecretaryMemoryCore(
       return { indexed: true, dimension: vector.length };
     },
 
+    async indexPendingEmbeddings(ownerId, scope, limit = 50) {
+      const hook = options.embedder;
+      if (!hook) return 0;
+      const cleanO = cleanOwner(ownerId);
+      const clauses = ['e.owner_id = ?'];
+      const params: any[] = [cleanO];
+      if (scope) {
+        clauses.push('e.scope = ?');
+        params.push(cleanScope(scope));
+      }
+      const rows = db.prepare(
+        `SELECT e.id, e.scope, e.text FROM secretary_episodic e
+          WHERE ${clauses.join(' AND ')}
+            AND NOT EXISTS (
+              SELECT 1 FROM secretary_memory_embeddings emb
+               WHERE emb.episodic_id = e.id AND emb.owner_id = e.owner_id AND emb.provider_id = ?
+            )
+          ORDER BY e.captured_at DESC LIMIT ?`
+      ).all(...params, hook.id, Math.max(1, Math.min(200, limit))) as Array<{ id: string; scope: string; text: string }>;
+      if (rows.length === 0) return 0;
+      let indexed = 0;
+      for (const row of rows) {
+        try {
+          await core.indexEpisodicEmbedding({ ownerId: cleanO, episodicId: row.id, hook });
+          indexed += 1;
+        } catch {
+          // Best-effort background embedding indexing.
+        }
+      }
+      return indexed;
+    },
+
     async searchEpisodicHybrid(input) {
-      const base = core.searchEpisodic({ ...input, limit: Math.max(input.limit ?? 20, 50) });
-      const [queryVector] = await input.embeddingHook.embed([input.query]);
-      if (!Array.isArray(queryVector) || queryVector.length === 0) return base.slice(0, input.limit ?? 20);
-      const cosine = (a: number[], b: number[]) => {
-        if (a.length !== b.length) return 0;
-        let dot = 0; let na = 0; let nb = 0;
-        for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
-        return na && nb ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
-      };
       const ownerId = cleanOwner(input.ownerId);
       const scopes = (input.scopes ?? (input.scope ? [input.scope] : [])).map(cleanScope);
-      const seenIds = new Set(base.map((r) => r.id));
-      const vectorOnly: Array<EpisodicRecord & { score: number }> = [];
-      const embRows = db.prepare(
-        `SELECT e.*, emb.vector_json FROM secretary_memory_embeddings emb
-           JOIN secretary_episodic e ON e.id = emb.episodic_id
-          WHERE emb.owner_id = ? AND emb.provider_id = ?
-            ${scopes.length ? `AND e.scope IN (${scopes.map(() => '?').join(',')})` : ''}
-          LIMIT 100000`
-      ).all(ownerId, input.embeddingHook.id, ...scopes) as any[];
-      for (const row of embRows) {
-        if (seenIds.has(row.id)) continue;
-        let sim = 0;
-        try { sim = Math.max(0, cosine(queryVector, JSON.parse(row.vector_json))); } catch { sim = 0; }
-        if (sim > 0.3) vectorOnly.push({ ...episodicFromRow(row), score: Number((0.4 * sim).toFixed(4)) });
-      }
-      const fused = [...base.map((record) => {
-        const row = db.prepare(
-          'SELECT vector_json FROM secretary_memory_embeddings WHERE episodic_id = ? AND owner_id = ? AND provider_id = ?'
-        ).get(record.id, record.ownerId, input.embeddingHook.id) as any;
-        let sim = 0;
-        if (row?.vector_json) {
-          try { sim = Math.max(0, cosine(queryVector, JSON.parse(row.vector_json))); } catch { sim = 0; }
+      const limit = Math.max(1, Math.min(200, input.limit ?? 20));
+      const base = core.searchEpisodic({ ...input, limit: Math.max(limit, 50) });
+      const [queryVector] = await input.embeddingHook.embed([input.query]);
+      if (!Array.isArray(queryVector) || queryVector.length === 0) return base.slice(0, limit);
+
+      const recordMap = new Map<string, EpisodicRecord>();
+      for (const r of base) recordMap.set(r.id, r);
+
+      const lexicalRank = base.map((r) => ({ id: r.id, score: r.score }));
+      const vectorRank: Array<{ id: string; score: number }> = [];
+
+      if (storage) {
+        const targetScopes = scopes.length > 0 ? scopes : ['personal', 'health', 'family', 'projects', 'cluster', 'briefing', 'side-conversation'];
+        const embs = storage.listMemoryEmbeddings({
+          ownerId,
+          scopes: targetScopes,
+          providerId: input.embeddingHook.id,
+        });
+        for (const emb of embs) {
+          const sim = Math.max(0, cosineSimilarityF32(queryVector, emb.vector));
+          if (sim > 0.15) {
+            vectorRank.push({ id: emb.episodicId, score: sim });
+            if (!recordMap.has(emb.episodicId)) {
+              const row = db
+                .prepare('SELECT * FROM secretary_episodic WHERE id = ? AND owner_id = ?')
+                .get(emb.episodicId, ownerId);
+              if (row) recordMap.set(emb.episodicId, episodicFromRow(row));
+            }
+          }
         }
-        return { ...record, score: Number((0.6 * record.score + 0.4 * sim).toFixed(4)) };
-      }), ...vectorOnly];
-      return fused.sort((a, b) => b.score - a.score).slice(0, input.limit ?? 20);
+      } else {
+        const embRows = db.prepare(
+          `SELECT e.*, emb.vector_json FROM secretary_memory_embeddings emb
+             JOIN secretary_episodic e ON e.id = emb.episodic_id
+            WHERE emb.owner_id = ? AND emb.provider_id = ?
+              ${scopes.length ? `AND e.scope IN (${scopes.map(() => '?').join(',')})` : ''}
+            LIMIT 100000`
+        ).all(ownerId, input.embeddingHook.id, ...scopes) as any[];
+        for (const row of embRows) {
+          let sim = 0;
+          try { sim = Math.max(0, cosineSimilarityF32(queryVector, JSON.parse(row.vector_json))); } catch { sim = 0; }
+          if (sim > 0.15) {
+            vectorRank.push({ id: row.id, score: sim });
+            if (!recordMap.has(row.id)) recordMap.set(row.id, episodicFromRow(row));
+          }
+        }
+      }
+      vectorRank.sort((a, b) => b.score - a.score);
+
+      const at = now().getTime();
+      const recencyRank = [...recordMap.values()]
+        .map((r) => {
+          const ageDays = Math.max(0, (at - Date.parse(r.capturedAt)) / 86_400_000);
+          return { id: r.id, score: Number.isFinite(ageDays) ? Math.exp(-ageDays / 90) : 0.5 };
+        })
+        .sort((a, b) => b.score - a.score);
+
+      const fused = rrfFuseRankings([lexicalRank, vectorRank, recencyRank], 60);
+      return fused
+        .map((entry) => {
+          const rec = recordMap.get(entry.id);
+          return rec ? { ...rec, score: Number(entry.rrfScore.toFixed(6)) } : null;
+        })
+        .filter((x): x is EpisodicRecord & { score: number } => Boolean(x))
+        .slice(0, limit);
+    },
+
+    asAssemblerSource(input) {
+      const ownerId = cleanOwner(input.ownerId);
+      const scopes = [...new Set(input.scopes.map(cleanScope))];
+      const limit = Math.max(1, Math.min(100, input.limit ?? 24));
+      return {
+        source: 'memory',
+        partition: scopes[0] ?? 'personal',
+        fetch: async (): Promise<ContextPacket[]> => {
+          const query = (input.query || '').trim();
+          const packets: ContextPacket[] = [];
+          const episodic =
+            query && options.embedder
+              ? await core
+                  .searchEpisodicHybrid({
+                    ownerId,
+                    scopes,
+                    query,
+                    limit,
+                    embeddingHook: options.embedder,
+                  })
+                  .catch(() => core.searchEpisodic({ ownerId, scopes, query, limit }))
+              : query
+                ? core.searchEpisodic({ ownerId, scopes, query, limit })
+                : core.listEpisodic({ ownerId, scope: scopes[0], limit }).map((r) => ({ ...r, score: 0.7 }));
+
+          for (const record of episodic) {
+            packets.push({
+              packetId: `pkt_${record.id}`,
+              source: 'memory',
+              scope: record.scope,
+              kind: 'episodic',
+              capturedAt: record.capturedAt,
+              checkedAt: now().toISOString(),
+              confidence: Math.min(1, Math.max(0, record.score)),
+              sensitivity: record.sensitivity,
+              text: record.text,
+              citation: `episodic:${record.id}`,
+              partition: record.scope,
+            });
+          }
+          for (const scope of scopes) {
+            for (const fact of core.listSemantic({
+              ownerId, scope, status: 'confirmed', limit: 50,
+            })) {
+              if (fact.decayed) continue;
+              packets.push({
+                packetId: `pkt_${fact.id}`,
+                source: 'memory',
+                scope: fact.scope,
+                kind: 'semantic',
+                capturedAt: fact.lastSeen,
+                checkedAt: now().toISOString(),
+                confidence: fact.effectiveConfidence,
+                sensitivity: sensitivityForScope(fact.scope),
+                text: `${fact.subject} ${fact.predicate} ${fact.object}`,
+                citation: `semantic:${fact.id}`,
+                partition: fact.scope,
+              });
+            }
+            for (const rule of core.listProcedural({ ownerId, scope, status: 'confirmed', limit: 50 })) {
+              packets.push({
+                packetId: `pkt_${rule.id}`,
+                source: 'memory',
+                scope: rule.scope,
+                kind: 'procedural',
+                capturedAt: rule.createdAt,
+                checkedAt: now().toISOString(),
+                confidence: 0.9,
+                sensitivity: sensitivityForScope(rule.scope),
+                text: rule.ruleText,
+                citation: `procedural:${rule.id} v${rule.version}`,
+                partition: rule.scope,
+              });
+            }
+          }
+          return packets.sort((a, b) => b.confidence - a.confidence).slice(0, limit);
+        },
+      };
     },
 
     runRetention(input = {}) {
@@ -916,9 +1188,17 @@ export function createSecretaryMemoryCore(
           WHERE owner_id = ? AND scope = ? AND lower(subject) = lower(?)
             AND lower(predicate) = lower(?) AND status IN ('candidate','confirmed')`
       ).all(ownerId, scope, subject, predicate) as any[];
-      const same = existing.find((r) => String(r.object).trim().toLowerCase() === object.trim().toLowerCase());
+      const same = existing.find(
+        (r) =>
+          decryptIfNeeded(scope, 'object', String(r.object)).trim().toLowerCase() ===
+          object.trim().toLowerCase()
+      );
       const contradictions = existing
-        .filter((r) => String(r.object).trim().toLowerCase() !== object.trim().toLowerCase())
+        .filter(
+          (r) =>
+            decryptIfNeeded(scope, 'object', String(r.object)).trim().toLowerCase() !==
+            object.trim().toLowerCase()
+        )
         .map((r) => r.id as string);
       let factRow: any;
       let created = false;
@@ -938,13 +1218,14 @@ export function createSecretaryMemoryCore(
       } else {
         created = true;
         const id = newId('sem', at);
+        const storedObject = encryptIfNeeded(scope, 'object', object);
         db.prepare(
           `INSERT INTO secretary_semantic
              (id, owner_id, scope, subject, predicate, object, confidence,
               evidence_ids_json, sensitive_category, status, first_seen, last_seen)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?)`
         ).run(
-          id, ownerId, scope, subject, predicate, object, confidence,
+          id, ownerId, scope, subject, predicate, storedObject, confidence,
           JSON.stringify(evidenceIds),
           classifySensitiveCategory({ scope, subject, predicate, object }),
           at.toISOString(), at.toISOString()
@@ -989,9 +1270,10 @@ export function createSecretaryMemoryCore(
         }
       }
       let extractorId = 'heuristic';
-      if (input.extractor) {
-        extractorId = `heuristic+${input.extractor.id}`;
-        const fromHook = await input.extractor.extract({ ownerId, scope, episodic });
+      const activeExtractor = input.extractor ?? options.extractor;
+      if (activeExtractor) {
+        extractorId = `heuristic+${activeExtractor.id}`;
+        const fromHook = await activeExtractor.extract({ ownerId, scope, episodic }).catch(() => []);
         for (const found of fromHook.slice(0, 100)) {
           proposals.push({ ownerId, scope, ...found, source: 'local-model-hook' });
         }
@@ -1004,13 +1286,81 @@ export function createSecretaryMemoryCore(
         );
       const before = countOpenDebrief();
       const candidates: SemanticFact[] = [];
+      const undoTokens: Array<{ semanticId: string; undoToken: string; undoExpiresAt: string }> = [];
       const seen = new Set<string>();
+      const at = now();
       for (const proposal of proposals) {
         try {
-          const { fact } = core.proposeSemanticCandidate(proposal);
-          if (!seen.has(fact.id)) {
-            seen.add(fact.id);
-            candidates.push(fact);
+          const sensitiveCategory = classifySensitiveCategory({
+            scope,
+            subject: String(proposal.subject ?? ''),
+            predicate: String(proposal.predicate ?? ''),
+            object: String(proposal.object ?? ''),
+          });
+          const tier = evaluateSemanticConfidenceTier({
+            scope,
+            confidence: proposal.confidence ?? 0.6,
+            sensitiveCategory,
+            now: at,
+          });
+          if (tier.decision === 'discard') continue;
+
+          const { fact, contradictions } = core.proposeSemanticCandidate(proposal);
+          let finalFact = fact;
+          if (
+            tier.decision === 'auto-confirm' &&
+            tier.undoToken &&
+            tier.undoExpiresAt &&
+            fact.status === 'candidate' &&
+            contradictions.length === 0
+          ) {
+            const iso = at.toISOString();
+            db.prepare(
+              `UPDATE secretary_semantic
+                  SET status = 'confirmed', validity_from = ?, decided_at = ?, decided_channel = 'auto-tier'
+                WHERE id = ? AND owner_id = ?`
+            ).run(iso, iso, fact.id, ownerId);
+            registerSemanticUndoToken({
+              db,
+              ownerId,
+              semanticId: fact.id,
+              undoToken: tier.undoToken,
+              undoExpiresAt: tier.undoExpiresAt,
+              now: at,
+            });
+            finalFact = {
+              ...fact,
+              status: 'confirmed',
+              requiresTap: false,
+              validityFrom: iso,
+              undoToken: tier.undoToken,
+              undoExpiresAt: tier.undoExpiresAt,
+            };
+            undoTokens.push({
+              semanticId: fact.id,
+              undoToken: tier.undoToken,
+              undoExpiresAt: tier.undoExpiresAt,
+            });
+          } else if (tier.decision === 'debrief-batch' && finalFact.status === 'candidate') {
+            core.enqueueDebrief({
+              ownerId,
+              scope,
+              kind: 'low-confidence',
+              question: `Batch review: ${finalFact.subject} ${finalFact.predicate} ${finalFact.object}?`,
+              evidenceIds: [finalFact.id, ...finalFact.evidenceIds],
+              proposedGuess: finalFact.object,
+              semantic: {
+                subject: finalFact.subject,
+                predicate: finalFact.predicate,
+                object: finalFact.object,
+                confidence: finalFact.confidence,
+              },
+              dedupeKey: `debrief-batch:${finalFact.id}`,
+            });
+          }
+          if (!seen.has(finalFact.id)) {
+            seen.add(finalFact.id);
+            candidates.push(finalFact);
           }
         } catch (err) {
           if (!(err instanceof MemoryCoreError)) throw err;
@@ -1021,6 +1371,7 @@ export function createSecretaryMemoryCore(
       return {
         candidates,
         debriefEnqueued: Math.max(0, after - before),
+        undoTokens,
         extractorId,
         episodicScanned: episodic.length,
       };
@@ -1120,18 +1471,21 @@ export function createSecretaryMemoryCore(
           ORDER BY version DESC LIMIT 1`
       ).get(ownerId, scope, ruleKey) as any;
       const conflictWith =
-        confirmed && String(confirmed.rule_text).trim().toLowerCase() !== gated.text.trim().toLowerCase()
+        confirmed &&
+        decryptIfNeeded(scope, 'rule_text', String(confirmed.rule_text)).trim().toLowerCase() !==
+          gated.text.trim().toLowerCase()
           ? (confirmed.id as string)
           : null;
       const at = now();
       const id = newId('pro', at);
+      const storedRuleText = encryptIfNeeded(scope, 'rule_text', gated.text);
       db.prepare(
         `INSERT INTO secretary_procedural
            (id, owner_id, scope, rule_key, rule_text, version, status,
             evidence_ids_json, conflict_with, created_at)
          VALUES (?, ?, ?, ?, ?, ?, 'candidate', ?, ?, ?)`
       ).run(
-        id, ownerId, scope, ruleKey, gated.text,
+        id, ownerId, scope, ruleKey, storedRuleText,
         Number((db.prepare(
           `SELECT COALESCE(MAX(version), 0) AS v FROM secretary_procedural
             WHERE owner_id = ? AND scope = ? AND rule_key = ?`
@@ -1462,21 +1816,54 @@ export function createSecretaryMemoryCore(
         ).all(...allParams) as Array<{ id: string }>;
         return rows.map((r) => r.id);
       };
-      const episodicIds = collect(
-        'secretary_episodic',
-        "(text LIKE ? ESCAPE '\\' OR COALESCE(metadata_json,'') LIKE ? ESCAPE '\\')",
-        like ? [like, like] : []
-      );
-      const semanticIds = collect(
-        'secretary_semantic',
-        "(subject LIKE ? ESCAPE '\\' OR predicate LIKE ? ESCAPE '\\' OR object LIKE ? ESCAPE '\\')",
-        like ? [like, like, like] : []
-      );
-      const proceduralIds = collect(
-        'secretary_procedural',
-        "(rule_key LIKE ? ESCAPE '\\' OR rule_text LIKE ? ESCAPE '\\')",
-        like ? [like, like] : []
-      );
+      const collectEncryptedMatches = (
+        table: 'secretary_episodic' | 'secretary_semantic' | 'secretary_procedural',
+        getPlaintext: (row: any) => string
+      ): string[] => {
+        if (!storage || !query) return [];
+        const qLower = query.toLowerCase();
+        const clauses = ['owner_id = ?'];
+        const allParams: any[] = [ownerId];
+        if (id) { clauses.push('id = ?'); allParams.push(id); }
+        if (scope) { clauses.push('scope = ?'); allParams.push(scope); }
+        const rows = db.prepare(`SELECT * FROM ${table} WHERE ${clauses.join(' AND ')}`).all(...allParams) as any[];
+        return rows
+          .filter((r) => shouldEncryptScope(String(r.scope)) && getPlaintext(r).toLowerCase().includes(qLower))
+          .map((r) => String(r.id));
+      };
+      const episodicIds = [...new Set([
+        ...collect(
+          'secretary_episodic',
+          "(text LIKE ? ESCAPE '\\' OR COALESCE(metadata_json,'') LIKE ? ESCAPE '\\')",
+          like ? [like, like] : []
+        ),
+        ...collectEncryptedMatches('secretary_episodic', (r) => {
+          const s = String(r.scope);
+          return `${decryptIfNeeded(s, 'text', String(r.text ?? ''))} ${decryptIfNeeded(s, 'metadata_json', String(r.metadata_json ?? ''))}`;
+        }),
+      ])];
+      const semanticIds = [...new Set([
+        ...collect(
+          'secretary_semantic',
+          "(subject LIKE ? ESCAPE '\\' OR predicate LIKE ? ESCAPE '\\' OR object LIKE ? ESCAPE '\\')",
+          like ? [like, like, like] : []
+        ),
+        ...collectEncryptedMatches('secretary_semantic', (r) => {
+          const s = String(r.scope);
+          return `${r.subject} ${r.predicate} ${decryptIfNeeded(s, 'object', String(r.object ?? ''))}`;
+        }),
+      ])];
+      const proceduralIds = [...new Set([
+        ...collect(
+          'secretary_procedural',
+          "(rule_key LIKE ? ESCAPE '\\' OR rule_text LIKE ? ESCAPE '\\')",
+          like ? [like, like] : []
+        ),
+        ...collectEncryptedMatches('secretary_procedural', (r) => {
+          const s = String(r.scope);
+          return `${r.rule_key} ${decryptIfNeeded(s, 'rule_text', String(r.rule_text ?? ''))}`;
+        }),
+      ])];
       const debriefIds = collect(
         'secretary_debrief',
         "(question LIKE ? ESCAPE '\\' OR COALESCE(proposed_guess,'') LIKE ? ESCAPE '\\' OR COALESCE(resolution,'') LIKE ? ESCAPE '\\' OR COALESCE(semantic_json,'') LIKE ? ESCAPE '\\')",
@@ -1571,12 +1958,24 @@ export function createSecretaryMemoryCore(
         collect('secretary_episodic',
           "(text LIKE ? ESCAPE '\\' OR COALESCE(metadata_json,'') LIKE ? ESCAPE '\\')",
           like ? [like, like] : []).length +
+        collectEncryptedMatches('secretary_episodic', (r) => {
+          const s = String(r.scope);
+          return `${decryptIfNeeded(s, 'text', String(r.text ?? ''))} ${decryptIfNeeded(s, 'metadata_json', String(r.metadata_json ?? ''))}`;
+        }).length +
         collect('secretary_semantic',
           "(subject LIKE ? ESCAPE '\\' OR predicate LIKE ? ESCAPE '\\' OR object LIKE ? ESCAPE '\\')",
           like ? [like, like, like] : []).length +
+        collectEncryptedMatches('secretary_semantic', (r) => {
+          const s = String(r.scope);
+          return `${r.subject} ${r.predicate} ${decryptIfNeeded(s, 'object', String(r.object ?? ''))}`;
+        }).length +
         collect('secretary_procedural',
           "(rule_key LIKE ? ESCAPE '\\' OR rule_text LIKE ? ESCAPE '\\')",
           like ? [like, like] : []).length +
+        collectEncryptedMatches('secretary_procedural', (r) => {
+          const s = String(r.scope);
+          return `${r.rule_key} ${decryptIfNeeded(s, 'rule_text', String(r.rule_text ?? ''))}`;
+        }).length +
         collect('secretary_debrief',
           "(question LIKE ? ESCAPE '\\' OR COALESCE(proposed_guess,'') LIKE ? ESCAPE '\\' OR COALESCE(resolution,'') LIKE ? ESCAPE '\\' OR COALESCE(semantic_json,'') LIKE ? ESCAPE '\\')",
           like ? [like, like, like, like] : []).length;
@@ -1849,7 +2248,15 @@ let defaultCoreDb: SqliteDb | null = null;
 export function getSecretaryMemoryCore(
   options: SecretaryMemoryCoreOptions = {}
 ): SecretaryMemoryCore {
-  if (options.db || options.audit !== undefined || options.guardConfig || options.now) {
+  if (
+    options.db ||
+    options.storage ||
+    options.embedder ||
+    options.extractor ||
+    options.audit !== undefined ||
+    options.guardConfig ||
+    options.now
+  ) {
     return createSecretaryMemoryCore(options);
   }
   const db = getDb();

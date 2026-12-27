@@ -14,6 +14,11 @@
  *   5. Deterministic auto-staging of `PendingApproval` + `approval_card` SSE
  *      event when `checkToolGrant` returns `approval_required`.
  */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
 import {
   assembleContext,
   checkToolGrant,
@@ -21,8 +26,14 @@ import {
   type ContextPacket,
   type StopAndAsk,
 } from './assembler.js';
-import type { ModelCeiling, ScopeManifest } from './manifest.js';
-import type { ApprovalService, PendingApproval } from '../approvals.js';
+import { chargeManifestToolCall, type ModelCeiling, type ScopeManifest } from './manifest.js';
+import {
+  VOICE_APPROVABLE_KINDS,
+  type ApprovalService,
+  type PendingApproval,
+} from '../approvals.js';
+import type { SqliteDb } from '../db.js';
+import { matchStandingMandate } from '../policy/standing-mandates.js';
 import { buildRouterHeaders, resolveRouterBaseUrl } from '../router-client.js';
 import { validateUpstreamHttpEndpoint } from '../ssrf-guard.js';
 
@@ -50,13 +61,85 @@ export interface CacheAlignedPrompt {
   prefixHash: string;
 }
 
-function fnvHash(str: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
+function sha256Prefix16(str: string): string {
+  return crypto.createHash('sha256').update(str, 'utf8').digest('hex').slice(0, 16);
+}
+
+function loadRouterCaCert(): string | undefined {
+  const candidates = [
+    process.env.ELUVIX_ROUTER_CA_CERT?.trim(),
+    path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'eluvix', 'tls', 'brain-cert.pem'),
+  ].filter((p): p is string => Boolean(p));
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return fs.readFileSync(p, 'utf8');
+    } catch {
+      // Try next.
+    }
   }
-  return (h >>> 0).toString(16).padStart(8, '0');
+  return undefined;
+}
+
+/**
+ * Default Router-aware fetch that supports local CA trust for loopback/LAN HTTPS `:3588`
+ * without ever setting `rejectUnauthorized: false`.
+ */
+export async function routerCaAwareFetch(urlStr: string, init: RequestInit = {}): Promise<Response> {
+  const ca = loadRouterCaCert();
+  const parsed = new URL(urlStr);
+  if (!ca || parsed.protocol !== 'https:') {
+    return globalThis.fetch(urlStr, init);
+  }
+  return new Promise<Response>((resolve, reject) => {
+    const req = https.request(
+      parsed,
+      {
+        method: init.method || 'GET',
+        headers: init.headers as Record<string, string> | undefined,
+        ca,
+        rejectUnauthorized: true,
+        signal: init.signal ?? undefined,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (Array.isArray(v)) {
+            for (const item of v) headers.append(k, item);
+          } else if (v !== undefined) {
+            headers.set(k, v);
+          }
+        }
+        const contentType = headers.get('content-type') || '';
+        if (contentType.includes('text/event-stream')) {
+          const stream = new ReadableStream({
+            start(controller) {
+              res.on('data', (chunk: Buffer) => controller.enqueue(new Uint8Array(chunk)));
+              res.on('end', () => controller.close());
+              res.on('error', (err) => controller.error(err));
+            },
+            cancel() {
+              res.destroy();
+            },
+          });
+          resolve(new Response(stream, { status: res.statusCode ?? 200, headers }));
+          return;
+        }
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve(new Response(Buffer.concat(chunks), { status: res.statusCode ?? 200, headers }));
+        });
+        res.on('error', reject);
+      }
+    );
+    req.on('error', reject);
+    if (typeof init.body === 'string' || Buffer.isBuffer(init.body)) {
+      req.write(init.body);
+    } else if (init.body instanceof Uint8Array) {
+      req.write(Buffer.from(init.body));
+    }
+    req.end();
+  });
 }
 
 export function formatCacheAlignedPrompt(input: {
@@ -94,7 +177,7 @@ export function formatCacheAlignedPrompt(input: {
     block1Slow,
     block2Dynamic,
     coldPrefix,
-    prefixHash: `${fnvHash(coldPrefix)}${fnvHash(coldPrefix.slice().split('').reverse().join(''))}`,
+    prefixHash: sha256Prefix16(coldPrefix),
   };
 }
 
@@ -102,6 +185,9 @@ export interface ExecutiveTurnTool {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
+  /** Optional canonical approval action kind (e.g. `email-send-external`, `delegate-work`). */
+  actionKind?: string;
+  approval?: 'none' | 'voice' | 'tap';
   execute: (args: Record<string, unknown>) => Promise<string>;
 }
 
@@ -114,6 +200,7 @@ export interface ExecutiveTurnInput {
   sources?: AssemblerSource[];
   tools?: ExecutiveTurnTool[];
   approvalService?: ApprovalService;
+  db?: SqliteDb;
   hasLocalModel?: boolean;
   stepTier?: StepTier;
   voiceMode?: boolean;
@@ -121,6 +208,7 @@ export interface ExecutiveTurnInput {
   routerBaseUrl?: string;
   routerApiKey?: string;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
   onEvent?: (event: ExecutiveSseEvent) => void;
   now?: Date;
 }
@@ -192,7 +280,7 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
     throw new Error(`Invalid routerBaseUrl (${routerBase}): ${validation.reason}`);
   }
 
-  const fetchFn = input.fetchImpl ?? globalThis.fetch;
+  const fetchFn = input.fetchImpl ?? routerCaAwareFetch;
   const maxRounds = Math.max(1, Math.min(6, input.maxRounds ?? 6));
   const stepTier: StepTier =
     assembled.effectiveModelCeiling === 'local-only'
@@ -230,8 +318,10 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
     const res = await fetchFn(`${routerBase}/api/v1/chat/completions`, {
       method: 'POST',
       headers,
+      signal: input.signal,
       body: JSON.stringify({
         model: input.voiceMode ? 'eluvix/fast-local' : 'auto',
+        stream: true,
         messages,
         ...(openAiTools.length > 0 ? { tools: openAiTools } : {}),
       }),
@@ -243,15 +333,81 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
       break;
     }
 
-    const json = (await res.json()) as any;
-    const msg = json?.choices?.[0]?.message ?? {};
-    const textContent = typeof msg.content === 'string' ? msg.content : '';
-    const toolCalls: Array<{ id?: string; function?: { name?: string; arguments?: string } }> =
-      Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    let textContent = '';
+    const toolCallMap = new Map<number, { id?: string; function: { name: string; arguments: string } }>();
+    const contentType = res.headers.get('content-type') || '';
+
+    if (contentType.includes('text/event-stream') && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          let parsed: any;
+          try {
+            parsed = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          const delta = parsed?.choices?.[0]?.delta;
+          if (!delta) continue;
+          if (typeof delta.content === 'string' && delta.content.length > 0) {
+            textContent += delta.content;
+            emit({ type: 'token', text: delta.content });
+          }
+          if (Array.isArray(delta.tool_calls)) {
+            for (const tcDelta of delta.tool_calls) {
+              const idx = Number(tcDelta.index ?? 0);
+              const existing = toolCallMap.get(idx) ?? {
+                id: undefined,
+                function: { name: '', arguments: '' },
+              };
+              if (typeof tcDelta.id === 'string' && tcDelta.id) existing.id = tcDelta.id;
+              if (typeof tcDelta.function?.name === 'string') {
+                existing.function.name += tcDelta.function.name;
+              }
+              if (typeof tcDelta.function?.arguments === 'string') {
+                existing.function.arguments += tcDelta.function.arguments;
+              }
+              toolCallMap.set(idx, existing);
+            }
+          }
+        }
+      }
+    } else {
+      const json = (await res.json()) as any;
+      const msg = json?.choices?.[0]?.message ?? {};
+      textContent = typeof msg.content === 'string' ? msg.content : '';
+      const rawCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      rawCalls.forEach((tc: any, idx: number) => {
+        toolCallMap.set(idx, {
+          id: tc.id,
+          function: {
+            name: String(tc.function?.name || ''),
+            arguments: String(tc.function?.arguments || '{}'),
+          },
+        });
+      });
+      if (rawCalls.length === 0 && textContent) {
+        emit({ type: 'token', text: textContent });
+      }
+    }
+
+    const toolCalls = [...toolCallMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, v]) => v);
 
     if (toolCalls.length === 0) {
       finalText = textContent;
-      if (finalText) emit({ type: 'token', text: finalText });
       break;
     }
 
@@ -260,6 +416,8 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
     const executions = await Promise.all(
       toolCalls.map(async (tc, idx) => {
         const name = String(tc.function?.name || '').trim();
+        const impl = toolMap.get(name);
+        const canonicalKind = (impl?.actionKind || name).toLowerCase();
         let args: Record<string, unknown> = {};
         try {
           args = JSON.parse(String(tc.function?.arguments || '{}'));
@@ -271,10 +429,32 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
         const verdict = checkToolGrant(input.manifest, name, { callsSoFar: toolCounts });
         if (!verdict.allowed) {
           if (verdict.code === 'approval_required' && input.approvalService) {
+            const mandate =
+              input.db
+                ? matchStandingMandate(
+                    {
+                      tenantId: input.tenantId,
+                      scope: input.manifest.scope,
+                      actionKind: canonicalKind,
+                      target: String(args.target || args.repo || args.host || args.roomId || '*'),
+                      now: input.now,
+                    },
+                    input.db
+                  )
+                : null;
+            if (mandate && impl) {
+              toolCounts[name] = (toolCounts[name] ?? 0) + 1;
+              if (input.db) {
+                try { chargeManifestToolCall(input.manifest, name, input.db); } catch {}
+              }
+              const output = await impl.execute(args);
+              emit({ type: 'tool_result', round, name, result: output, allowed: true });
+              return { tool_call_id: tc.id || `call_${round}_${idx}`, content: output };
+            }
             const approval = input.approvalService.createApproval(input.principalId, {
-              kind: name,
+              kind: canonicalKind,
               title: `Approve ${name} (${input.manifest.scope})`,
-              payload: args,
+              payload: { scope: input.manifest.scope, ...args },
             });
             stagedApprovals.push(approval);
             emit({
@@ -287,7 +467,7 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
                 status: approval.status,
                 expiresAt: approval.expiresAt,
               },
-              voiceApprovable: false,
+              voiceApprovable: VOICE_APPROVABLE_KINDS.has(canonicalKind),
             });
           }
           const resultStr = JSON.stringify({ error: verdict.code, message: verdict.message });
@@ -295,13 +475,15 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
           return { tool_call_id: tc.id || `call_${round}_${idx}`, content: resultStr };
         }
 
-        const impl = toolMap.get(name);
         if (!impl) {
           const resultStr = JSON.stringify({ error: 'unknown_tool', message: `Tool ${name} not wired.` });
           emit({ type: 'tool_result', round, name, result: resultStr, allowed: false });
           return { tool_call_id: tc.id || `call_${round}_${idx}`, content: resultStr };
         }
         toolCounts[name] = (toolCounts[name] ?? 0) + 1;
+        if (input.db) {
+          try { chargeManifestToolCall(input.manifest, name, input.db); } catch {}
+        }
         const output = await impl.execute(args);
         emit({ type: 'tool_result', round, name, result: output, allowed: true });
         return { tool_call_id: tc.id || `call_${round}_${idx}`, content: output };
