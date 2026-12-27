@@ -131,6 +131,70 @@ importers:
         specifier: ^5.7.3
         version: 5.9.3
 
+  plugins/04-openproject:
+    dependencies:
+      '@eluvixos/eluvix-core':
+        specifier: workspace:*
+        version: link:../../packages/eluvix-core
+      '@eluvixos/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
+  plugins/05-matrix:
+    dependencies:
+      '@eluvixos/eluvix-core':
+        specifier: workspace:*
+        version: link:../../packages/eluvix-core
+      '@eluvixos/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
+  plugins/06-markdown-vault:
+    dependencies:
+      '@eluvixos/eluvix-core':
+        specifier: workspace:*
+        version: link:../../packages/eluvix-core
+      '@eluvixos/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
+  plugins/07-email-inbox:
+    dependencies:
+      '@eluvixos/eluvix-core':
+        specifier: workspace:*
+        version: link:../../packages/eluvix-core
+      '@eluvixos/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
 packages:
 
   '@emnapi/runtime@1.11.3':
