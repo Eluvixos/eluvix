@@ -4,6 +4,7 @@
  */
 export type ExecutiveEvent =
   | { type: 'manifest'; manifestId: string; scope: string; modelCeiling: string }
+  | { type: 'route'; upstream: string; model: string; tier: string; local: boolean; costUsd: number }
   | { type: 'stop_and_ask'; stopAndAsk: { code: string; message: string } }
   | { type: 'token'; text: string }
   | { type: 'tool_call'; round: number; name: string; args: Record<string, unknown> }
@@ -114,6 +115,25 @@ export class EluvixBrainClient {
       method: 'POST',
       body: JSON.stringify(assertion),
     });
+  }
+
+  async issueWatchPairingCode(deviceLabel = 'Pixel Watch', ttlSeconds = 90) {
+    return this.reqJson<{
+      code: string;
+      expiresAt: string;
+      ttlSeconds: number;
+      tenantId: string;
+      displayName: string;
+      tailnetUrl: string | null;
+      tunnelUrl: string | null;
+    }>('/api/v1/auth/pair/issue', {
+      method: 'POST',
+      body: JSON.stringify({ deviceLabel, ttlSeconds }),
+    });
+  }
+
+  async getWatchComplications() {
+    return this.reqJson<WatchComplicationPayload>('/api/v1/watch/complications');
   }
 
   async getBriefing(peek = true) {
@@ -380,8 +400,10 @@ export function parseExecutiveSseChunk(raw: string): ExecutiveEvent[] {
 }
 
 export interface WatchComplicationPayload {
+  tenantId?: string;
   clusterShield: 'green' | 'amber' | 'red';
   nextCommitment: string;
   pendingApprovals: number;
+  shortText?: string;
   updatedAt: string;
 }

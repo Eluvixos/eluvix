@@ -86,6 +86,17 @@ export interface EnrollmentTokenRecord {
   createdAt: string;
 }
 
+export interface WatchPairingCodeRecord {
+  codeHash: string;
+  tenantId: string;
+  principalId: string;
+  deviceLabel: string;
+  expiresAt: string;
+  expiresAtMs: number;
+  usedAt: string | null;
+  createdAt: string;
+}
+
 export interface SharedScopeBridgeRecord {
   id: string;
   source: string;
@@ -198,6 +209,25 @@ export function initDirectorySchema(db: SqliteDb): void {
     );
     CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires
       ON webauthn_challenges(expires_at_ms ASC);
+
+    CREATE TABLE IF NOT EXISTS watch_pairing_codes (
+      code_hash TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      principal_id TEXT NOT NULL,
+      device_label TEXT NOT NULL DEFAULT 'Pixel Watch',
+      expires_at_ms INTEGER NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_watch_pairing_codes_expires
+      ON watch_pairing_codes(expires_at_ms ASC);
+
+    CREATE TABLE IF NOT EXISTS watch_pairing_attempts (
+      client_key TEXT NOT NULL,
+      attempted_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_watch_pairing_attempts_client_time
+      ON watch_pairing_attempts(client_key, attempted_at_ms ASC);
   `);
   // Migration guard for existing directory databases created before wrapped_router_key_json.
   try {

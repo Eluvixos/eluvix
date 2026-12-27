@@ -16,6 +16,8 @@ export default function MobileQuickDashboardPage() {
   const [fitHeadline, setFitHeadline] = useState('FitDjinn (local-only)');
   const [workOrders, setWorkOrders] = useState<any[]>([]);
   const [statusMsg, setStatusMsg] = useState('');
+  const [watchPairing, setWatchPairing] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [watchPairingBusy, setWatchPairingBusy] = useState(false);
 
   // Quick FitDjinn log
   const [foodName, setFoodName] = useState('');
@@ -59,6 +61,19 @@ export default function MobileQuickDashboardPage() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  async function handlePairWatch() {
+    setWatchPairingBusy(true);
+    try {
+      const issued = await client.issueWatchPairingCode('Pixel Watch');
+      setWatchPairing({ code: issued.code, expiresAt: issued.expiresAt });
+      setStatusMsg('Enter this code on your Pixel Watch within 90 seconds to pair it.');
+    } catch (err: any) {
+      setStatusMsg(`Watch pairing failed: ${err?.message || 'error'}`);
+    } finally {
+      setWatchPairingBusy(false);
+    }
+  }
 
   async function handleApprove(a: any) {
     try {
@@ -143,6 +158,23 @@ export default function MobileQuickDashboardPage() {
       {statusMsg && (
         <div style={{ padding: 10, borderRadius: 10, background: '#1e293b', fontSize: 12 }}>{statusMsg}</div>
       )}
+
+      <section style={{ borderRadius: 14, padding: 16, background: '#082f49', border: '1px solid #0ea5e9' }}>
+        <div style={{ fontSize: 12, color: '#7dd3fc', marginBottom: 6 }}>WatchTalk Pairing</div>
+        <button onClick={handlePairWatch} disabled={watchPairingBusy || !me} style={{ width: '100%', padding: 10, borderRadius: 8, background: '#0ea5e9', color: '#082f49', border: 'none', fontWeight: 700 }}>
+          {watchPairingBusy ? 'Pairing…' : 'Pair Pixel Watch'}
+        </button>
+        {watchPairing && (
+          <div style={{ textAlign: 'center', marginTop: 10 }}>
+            <div style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 32, letterSpacing: '0.35em', fontWeight: 800, color: '#f0f9ff' }}>
+              {watchPairing.code}
+            </div>
+            <div style={{ fontSize: 12, color: '#bae6fd', marginTop: 4 }}>
+              Single use · expires {new Date(watchPairing.expiresAt).toLocaleTimeString()}
+            </div>
+          </div>
+        )}
+      </section>
 
       <section style={{ borderRadius: 14, padding: 16, background: '#0f172a', border: '1px solid #1e293b' }}>
         <div style={{ fontSize: 12, color: '#38bdf8', marginBottom: 6 }}>Passkey Approvals ({approvals.length})</div>

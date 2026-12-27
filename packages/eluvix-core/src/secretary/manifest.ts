@@ -434,6 +434,63 @@ export const SCOPE_TEMPLATES: Record<string, ScopeTemplate> = {
   },
 };
 
+/**
+ * Phase 8 multi-scope voice intent classifier. Routes a WatchTalk voice
+ * transcript to the narrowest enabled scope so health/family turns land on
+ * their `local-only` scope templates (and are clamped to
+ * `eluvix/fast-local` in the runtime) even when a cloud tier was requested.
+ *
+ * Explicit family markers are checked before health: "Sunday dinner on the
+ * family calendar" is a family turn even though it contains a food word.
+ * Both scopes are `local-only`, so either classification stays sovereign.
+ *
+ * Health intentionally requires only the enabled `health` scope, not the
+ * `fitdjinn` connector: tenants such as `mom`/`jvl` have health enabled
+ * without a FitDjinn assignment, and their meal/weight turns must still
+ * classify as health (local-only) instead of falling through to `personal`.
+ */
+export function inferVoiceTurnScope(input: {
+  transcript: string;
+  enabledScopes: string[];
+  assignedConnectors?: string[];
+}): string {
+  const text = String(input.transcript || '').trim();
+  const scopes = new Set((input.enabledScopes || []).map((s) => s.toLowerCase()));
+  const connectors = new Set((input.assignedConnectors || []).map((c) => c.toLowerCase()));
+
+  if (
+    scopes.has('family') &&
+    /\b(family|mom|shared calendar|sunday dinner|family calendar|visit mom)\b/i.test(text)
+  ) {
+    return 'family';
+  }
+
+  if (
+    scopes.has('health') &&
+    /\b(log|ate|eat|food|meal|breakfast|lunch|dinner|snack|kcal|calorie|calories|protein|carb|carbs|fat|macro|macros|weight|weigh|workout|exercise|gym|sleep|fitdjinn|scale|grams?|oz|salmon|chicken|steak|ribeye|eggs?)\b/i.test(text)
+  ) {
+    return 'health';
+  }
+
+  if (
+    scopes.has('cluster') &&
+    (connectors.has('eluvixos-vigilante') || connectors.has('cluster-telemetry')) &&
+    /\b(cluster|k3s|kube|kubernetes|pod|pods|node|nodes|zfs|zpool|truenas|axonwall|vigilante|siem|eluvixos|firewall|cpu|ram|memory usage|disk|vram|gpu|alert|alerts|telemetry|uptime)\b/i.test(text)
+  ) {
+    return 'cluster';
+  }
+
+  if (
+    scopes.has('projects') &&
+    /\b(project|projects|openproject|ticket|issue|bug|sprint|milestone|pr|pull request|commit|deploy|work order|paperclip|multica|repo|repository|build|ci|vault|obsidian|markdown)\b/i.test(text)
+  ) {
+    return 'projects';
+  }
+
+  if (scopes.has('personal')) return 'personal';
+  return input.enabledScopes[0]?.toLowerCase() || 'personal';
+}
+
 export const DEFAULT_MANIFEST_TTL_HOURS = 12;
 export const MAX_MANIFEST_TTL_HOURS = 24 * 7;
 

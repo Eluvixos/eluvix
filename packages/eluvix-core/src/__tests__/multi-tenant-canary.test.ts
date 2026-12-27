@@ -218,6 +218,9 @@ describe('Phase 1 Canary Gate — Multi-Tenant Isolation & Vault Encryption', ()
       'utf8'
     );
     const authData = Buffer.alloc(37);
+    // rpIdHash for the expected origin's hostname (Phase 8: derived and
+    // verified even when expectedRpId is omitted).
+    crypto.createHash('sha256').update('127.0.0.1', 'utf8').digest().copy(authData, 0);
     authData[32] = 0x05; // UP (0x01) + UV (0x04)
     authData.writeUInt32BE(1, 33);
 

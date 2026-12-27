@@ -23,7 +23,7 @@ import {
 } from '../approvals.js';
 import { createCalendarService, createDbCalendarStore } from '../calendar.js';
 import { createDelegationService, createDbDelegationStore } from '../delegation.js';
-import { createDbManifestStore, mintScopeManifest } from '../secretary/manifest.js';
+import { createDbManifestStore, inferVoiceTurnScope, mintScopeManifest } from '../secretary/manifest.js';
 import {
   executeExecutiveTurn,
   routerCaAwareFetch,
@@ -42,10 +42,118 @@ import { unwrapTenantSecret, type WrappedTenantSecret } from '../storage/envelop
 
 export interface WatchComplicationFrame {
   type: 'complications';
+  tenantId?: string;
   clusterShield: 'green' | 'amber' | 'red';
   nextCommitment: string;
   pendingApprovals: number;
+  /** Watch-face SHORT_TEXT: `OK`, `1 tap`, `2 tap`, `WARN`, or `ALRT`. */
+  shortText?: string;
   updatedAt: string;
+}
+
+/**
+ * Live complication snapshot for one tenant, shared by the :3591 voice mux
+ * push frames and `GET /api/v1/watch/complications`. Strictly tenant-scoped:
+ * approvals, calendar, reminders, and plugin status are all read from the
+ * tenant's own database / tenant_id rows only.
+ */
+export function computeTenantComplications(
+  tenantId: string,
+  opts: { db?: SqliteDb; principalId?: string; now?: Date } = {}
+): WatchComplicationFrame {
+  const cleanTenant = tenantId.trim().toLowerCase();
+  const db = opts.db ?? getTenantDb(cleanTenant);
+  const principalId = opts.principalId ?? `principal:${cleanTenant}`;
+  const nowIso = (opts.now ?? new Date()).toISOString();
+
+  let pendingApprovals = 0;
+  try {
+    const row = db
+      .prepare(`SELECT COUNT(*) AS n FROM pending_approvals WHERE user_id = ? AND status = 'pending'`)
+      .get(principalId) as { n?: number } | undefined;
+    pendingApprovals = Number(row?.n ?? 0);
+  } catch {
+    pendingApprovals = 0;
+  }
+
+  // Plugin status severity, when a status writer has recorded one. Nothing
+  // in-tree writes a `status` row yet (only `config`), so this is a forward
+  // seam: any non-config row for the vigilante/telemetry plugins carrying a
+  // severity is honored, tenant-scoped by tenant_id.
+  let severity: string | null = null;
+  try {
+    const rows = db
+      .prepare(
+        `SELECT value_json FROM plugin_state
+          WHERE tenant_id = ? AND state_key != 'config'
+            AND plugin_id IN ('eluvixos-vigilante', 'cluster-telemetry')`
+      )
+      .all(cleanTenant) as Array<{ value_json?: string }>;
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(String(row.value_json || '{}')) as any;
+        const sev = String(
+          parsed?.severity ?? parsed?.status?.severity ?? parsed?.summary?.severity ?? ''
+        ).toLowerCase();
+        if (sev === 'critical') severity = 'critical';
+        else if (sev === 'warning' && severity !== 'critical') severity = 'warning';
+      } catch {
+        // Ignore malformed status rows.
+      }
+    }
+  } catch {
+    severity = null;
+  }
+
+  const clusterShield: WatchComplicationFrame['clusterShield'] =
+    severity === 'critical'
+      ? 'red'
+      : severity === 'warning' || pendingApprovals > 0
+        ? 'amber'
+        : 'green';
+
+  const shortText =
+    clusterShield === 'red'
+      ? 'ALRT'
+      : pendingApprovals > 0
+        ? `${pendingApprovals} tap`
+        : clusterShield === 'amber'
+          ? 'WARN'
+          : 'OK';
+
+  let nextCommitment =
+    pendingApprovals > 0 ? `${pendingApprovals} pending tap approval(s)` : 'All clear';
+  if (pendingApprovals === 0) {
+    try {
+      const ev = db
+        .prepare(
+          `SELECT title, starts_at FROM calendar_events WHERE user_id = ? AND starts_at >= ? ORDER BY starts_at ASC LIMIT 1`
+        )
+        .get(principalId, nowIso) as { title?: string; starts_at?: string } | undefined;
+      const rem = db
+        .prepare(
+          `SELECT title, due_at FROM reminders WHERE user_id = ? AND status = 'pending' ORDER BY due_at ASC LIMIT 1`
+        )
+        .get(principalId) as { title?: string; due_at?: string | null } | undefined;
+      if (ev?.title && ev.starts_at) {
+        nextCommitment = `${ev.title} (${ev.starts_at})`;
+      } else if (rem?.title) {
+        nextCommitment = rem.due_at ? `${rem.title} (${rem.due_at})` : rem.title;
+      }
+    } catch {
+      // Keep default 'All clear'.
+    }
+  }
+
+  return {
+    type: 'complications',
+    tenantId: cleanTenant,
+    clusterShield,
+    nextCommitment,
+    pendingApprovals,
+    shortText,
+    updatedAt: nowIso,
+  };
 }
 
 /**
@@ -265,15 +373,11 @@ export function createBrainVoiceMuxHandlers(opts: {
       const pluginSources = rt.assignedPlugins.map((p) => p.id);
       const pluginToolNames = rt.assignedPlugins.flatMap((p) => p.tools.map((t) => t.name));
 
-      const hasHealth =
-        rt.assignedPlugins.some((p) => p.id === 'fitdjinn') &&
-        (rt.tenant?.enabledScopes ?? []).includes('health');
-      const isHealthTurn =
-        hasHealth &&
-        /\b(log|ate|eat|food|meal|kcal|calorie|calories|protein|carb|carbs|fat|macro|macros|weight|weigh|workout|gym|sleep|fitdjinn|salmon|chicken|steak|ribeye|eggs?)\b/i.test(
-          transcript
-        );
-      const voiceScope = isHealthTurn ? 'health' : 'personal';
+      const voiceScope = inferVoiceTurnScope({
+        transcript,
+        enabledScopes: rt.tenant?.enabledScopes ?? ['personal'],
+        assignedConnectors: rt.tenant?.assignedConnectors ?? [],
+      });
 
       const { manifest } = mintScopeManifest({
         identity: { userId: rt.principalId, scopes: principalScopes, via: 'api-key' },
@@ -441,51 +545,7 @@ export function createBrainVoiceMuxHandlers(opts: {
     },
 
     async getComplications(tenantId) {
-      const cleanTenant = tenantId.trim().toLowerCase();
-      const db = getTenantDb(cleanTenant);
-      const principalId = `principal:${cleanTenant}`;
-      const nowIso = new Date().toISOString();
-      let pendingApprovals = 0;
-      try {
-        const row = db
-          .prepare(`SELECT COUNT(*) AS n FROM pending_approvals WHERE user_id = ? AND status = 'pending'`)
-          .get(principalId) as { n?: number } | undefined;
-        pendingApprovals = Number(row?.n ?? 0);
-      } catch {
-        pendingApprovals = 0;
-      }
-
-      let nextCommitment =
-        pendingApprovals > 0 ? `${pendingApprovals} pending tap approval(s)` : 'All clear';
-      if (pendingApprovals === 0) {
-        try {
-          const ev = db
-            .prepare(
-              `SELECT title, starts_at FROM calendar_events WHERE user_id = ? AND starts_at >= ? ORDER BY starts_at ASC LIMIT 1`
-            )
-            .get(principalId, nowIso) as { title?: string; starts_at?: string } | undefined;
-          const rem = db
-            .prepare(
-              `SELECT title, due_at FROM reminders WHERE user_id = ? AND status = 'pending' ORDER BY due_at ASC LIMIT 1`
-            )
-            .get(principalId) as { title?: string; due_at?: string | null } | undefined;
-          if (ev?.title && ev.starts_at) {
-            nextCommitment = `${ev.title} (${ev.starts_at})`;
-          } else if (rem?.title) {
-            nextCommitment = rem.due_at ? `${rem.title} (${rem.due_at})` : rem.title;
-          }
-        } catch {
-          // Keep default 'All clear'.
-        }
-      }
-
-      return {
-        type: 'complications',
-        clusterShield: pendingApprovals > 2 ? 'amber' : 'green',
-        nextCommitment,
-        pendingApprovals,
-        updatedAt: nowIso,
-      };
+      return computeTenantComplications(tenantId);
     },
 
     async approveVoiceAction(input) {

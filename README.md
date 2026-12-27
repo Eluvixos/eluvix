@@ -17,7 +17,7 @@
 - `packages/plugin-sdk` (`@eluvixos/plugin-sdk`) — `EluvixCapabilityPlugin` SDK, `PluginRegistry`, and scope-jailed `McpCapabilityAdapter`.
 - `packages/client-sdk` (`@eluvixos/client-sdk`) — Browser/Mobile/Watch-safe typed REST + SSE client (zero `node:*` imports).
 - `plugins/01-eluvixos-vigilante` .. `plugins/07-email-inbox` — Ordered 7 first-party capability plugins.
-- `apps/web` — Next.js 16 `:3590` server (`server.mjs`), Role-Adaptive Cockpit (`josh`, `mom`, `jvl`), Mobile Quick Dashboard PWA (`/mobile`), and 20+ `/api/v1/*` routes.
+- `apps/web` — Next.js 16 `:3590` server (`server.mjs`), Role-Adaptive Cockpit (`josh`, `mom`, `jvl`), Mobile Quick Dashboard PWA (`/mobile`), and 34 `/api/v1/*` routes, including Phase 8 WatchTalk pairing (`/api/v1/auth/pair/*`) and watch gateway introspection/complications (`/api/v1/watch/*`).
 - `apps/watchtalk-protocol` — AsyncAPI spec, TypeScript reference client, Wear OS Kotlin/Compose & watchOS SwiftUI bindings.
 
 ## Day-1 Multi-Tenant Bootstrap (`josh`, `mom`, `jvl`)
@@ -33,3 +33,4 @@ pnpm test           # Runs all canary & golden eval suites
 
 - `packages/eluvix-core`: 6 Vitest suites covering standalone brain, multi-tenant vault isolation & envelope encryption, ReAct cache alignment & anti-fatigue tiering, 4-tier orchestration pyramid & review bundles, WatchTalk `:3591` `< 500ms` latency & voice safety gate, and the Golden Eval & Soak suite.
 - `packages/plugin-sdk`: Phase 3 canary gate verifying 90s `AlertCorrelator` deduplication, `fitdjinn` `local-only` hard lock, and MCP secret redaction/tap defaults.
+- `apps/web`: 3 Vitest suites (Phase 7 E2E wiring, Phase 7.1 hotfix, Phase 8 WatchTalk pairing/session/complications, voice scope routing with `local-only` tier clamp, and wrist approval gates), run by `pnpm test`.

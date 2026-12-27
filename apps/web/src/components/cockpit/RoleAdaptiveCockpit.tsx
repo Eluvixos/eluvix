@@ -52,6 +52,8 @@ export function RoleAdaptiveCockpit() {
   const [newTenantId, setNewTenantId] = useState('');
   const [newTenantEmail, setNewTenantEmail] = useState('');
   const [createdInvite, setCreatedInvite] = useState<string | null>(null);
+  const [watchPairing, setWatchPairing] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [watchPairingBusy, setWatchPairingBusy] = useState(false);
 
   const loadWorkspace = useCallback(async (profile: BrainMeResponse) => {
     const activeScope = profile.enabledScopes[0] || 'personal';
@@ -249,6 +251,19 @@ export function RoleAdaptiveCockpit() {
     if (wRes) setWorkOrders(wRes.workOrders || []);
   }
 
+  async function handlePairWatch() {
+    setWatchPairingBusy(true);
+    try {
+      const issued = await client.issueWatchPairingCode('Pixel Watch');
+      setWatchPairing({ code: issued.code, expiresAt: issued.expiresAt });
+      setStatusBanner('Enter this code on your Pixel Watch within 90 seconds to pair it.');
+    } catch (err: any) {
+      setStatusBanner(`Watch pairing failed: ${err?.message || 'error'}`);
+    } finally {
+      setWatchPairingBusy(false);
+    }
+  }
+
   async function handleCreateInvite() {
     if (!newTenantId.trim() || !newTenantEmail.trim()) return;
     const res = await client.createTenantInvite({
@@ -334,10 +349,27 @@ export function RoleAdaptiveCockpit() {
             <a href="/mobile" style={{ color: '#38bdf8' }}>Mobile Dashboard</a>
           </p>
         </div>
-        <button onClick={() => loadWorkspace(me)} style={{ padding: '6px 12px', borderRadius: 8, border: '1px solid #334155', background: '#0f172a', color: '#f8fafc', cursor: 'pointer' }}>
-          Refresh
-        </button>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button onClick={handlePairWatch} disabled={watchPairingBusy} style={{ padding: '6px 12px', borderRadius: 8, border: '1px solid #0ea5e9', background: '#082f49', color: '#e0f2fe', cursor: 'pointer', fontWeight: 600 }}>
+            {watchPairingBusy ? 'Pairing…' : 'Pair Pixel Watch'}
+          </button>
+          <button onClick={() => loadWorkspace(me)} style={{ padding: '6px 12px', borderRadius: 8, border: '1px solid #334155', background: '#0f172a', color: '#f8fafc', cursor: 'pointer' }}>
+            Refresh
+          </button>
+        </div>
       </header>
+
+      {watchPairing && (
+        <div style={{ marginBottom: 14, padding: 16, borderRadius: 12, background: '#082f49', border: '1px solid #0ea5e9', textAlign: 'center' }}>
+          <div style={{ fontSize: 12, color: '#7dd3fc', marginBottom: 6 }}>Pixel Watch pairing code — single use</div>
+          <div style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 32, letterSpacing: '0.35em', fontWeight: 800, color: '#f0f9ff' }}>
+            {watchPairing.code}
+          </div>
+          <div style={{ fontSize: 12, color: '#bae6fd', marginTop: 6 }}>
+            Expires {new Date(watchPairing.expiresAt).toLocaleTimeString()}
+          </div>
+        </div>
+      )}
 
       {statusBanner && (
         <div style={{ marginBottom: 14, padding: '10px 14px', borderRadius: 10, background: '#1e293b', border: '1px solid #38bdf8', fontSize: 13 }}>

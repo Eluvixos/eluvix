@@ -4,7 +4,16 @@
  * are returned only once at mint time.
  */
 import crypto from 'node:crypto';
-import { getDirectoryDb, type DeviceTokenRecord, type EnrollmentTokenRecord, type InviteTokenRecord, type TenantRolePreset } from '../storage/directory.js';
+import {
+  getDirectoryDb,
+  getTenant,
+  initDirectorySchema,
+  type DeviceTokenRecord,
+  type EnrollmentTokenRecord,
+  type InviteTokenRecord,
+  type TenantRolePreset,
+  type WatchPairingCodeRecord,
+} from '../storage/directory.js';
 import type { SqliteDb } from '../db.js';
 import { WATCHTALK_SECRETARY_KEY_SCOPES } from '../secretary-types.js';
 import { approvalPayloadHash, type ApprovalChannel } from '../approvals.js';
@@ -290,4 +299,186 @@ export function buildWebAuthnApprovalChallenge(payload: Record<string, unknown>,
     .createHash('sha256')
     .update(`eluvix-uv-approve:${hash}:${salt}`, 'utf8')
     .digest('base64url');
+}
+
+/**
+ * Phase 8 WatchTalk pairing: 6-character single-use codes issued by a
+ * signed-in (non-voice) tenant session and redeemed by the watch for a
+ * revocable `elx_brain_<tenant>_watch-*` device token (`channel: 'voice'`).
+ * Codes are stored only as domain-separated SHA-256 hashes; failed
+ * redemption attempts are rate-limited per client key.
+ */
+const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function normalizePairingCode(raw: string): string {
+  return String(raw || '').trim().toUpperCase().replace(/[\s-]+/g, '');
+}
+
+export function hashPairingCode(normalized: string): string {
+  return hashToken(`elx_pair:${normalized}`);
+}
+
+export function issueWatchPairingCode(input: {
+  tenantId: string;
+  principalId: string;
+  deviceLabel?: string;
+  ttlSeconds?: number;
+  nowMs?: number;
+  db?: SqliteDb;
+}): { code: string; expiresAt: string; ttlSeconds: number; record: WatchPairingCodeRecord } {
+  const db = input.db ?? getDirectoryDb();
+  initDirectorySchema(db);
+  const nowMs = input.nowMs ?? Date.now();
+  const ttlSeconds = Math.max(30, Math.min(300, Math.floor(input.ttlSeconds ?? 90) || 90));
+  const cleanTenant = input.tenantId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  const label = (input.deviceLabel || 'Pixel Watch').slice(0, 64);
+  const expiresAtMs = nowMs + ttlSeconds * 1000;
+  const expiresAt = new Date(expiresAtMs).toISOString();
+  const createdAt = new Date(nowMs).toISOString();
+
+  db.prepare('DELETE FROM watch_pairing_codes WHERE expires_at_ms <= ?').run(nowMs);
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const bytes = crypto.randomBytes(6);
+    let code = '';
+    for (let i = 0; i < 6; i++) code += PAIRING_ALPHABET[bytes[i]! & 31];
+    const codeHash = hashPairingCode(code);
+    try {
+      db.prepare(
+        `INSERT INTO watch_pairing_codes
+           (code_hash, tenant_id, principal_id, device_label, expires_at_ms, used_at, created_at)
+         VALUES (?, ?, ?, ?, ?, NULL, ?)`
+      ).run(codeHash, cleanTenant, input.principalId, label, expiresAtMs, createdAt);
+      return {
+        code,
+        expiresAt,
+        ttlSeconds,
+        record: {
+          codeHash,
+          tenantId: cleanTenant,
+          principalId: input.principalId,
+          deviceLabel: label,
+          expiresAt,
+          expiresAtMs,
+          usedAt: null,
+          createdAt,
+        },
+      };
+    } catch (err) {
+      if (!String((err as Error)?.message || '').includes('UNIQUE')) throw err;
+      // Primary-key collision on the random code: retry with fresh bytes.
+    }
+  }
+  throw new Error('watch pairing code issuance failed after repeated collisions');
+}
+
+export type RedeemWatchPairingResult =
+  | {
+      ok: true;
+      tenantId: string;
+      principalId: string;
+      displayName: string;
+      deviceId: string;
+      rawToken: string;
+      tokenRecord: DeviceTokenRecord;
+    }
+  | {
+      ok: false;
+      reason: 'rate_limited' | 'invalid_or_expired' | 'tenant_not_found';
+      retryAfterSeconds?: number;
+    };
+
+export function redeemWatchPairingCode(input: {
+  code: string;
+  platform?: string;
+  deviceModel?: string;
+  clientKey?: string;
+  failureLimit?: number;
+  failureWindowMs?: number;
+  nowMs?: number;
+  db?: SqliteDb;
+}): RedeemWatchPairingResult {
+  const db = input.db ?? getDirectoryDb();
+  initDirectorySchema(db);
+  const nowMs = input.nowMs ?? Date.now();
+  const windowMs = Math.max(1000, input.failureWindowMs ?? 60_000);
+  const failureLimit = Math.max(1, input.failureLimit ?? 5);
+  const clientKey = (input.clientKey || 'unknown').slice(0, 128);
+
+  db.prepare('DELETE FROM watch_pairing_attempts WHERE attempted_at_ms <= ?').run(nowMs - windowMs);
+  const failures = db
+    .prepare(
+      `SELECT COUNT(*) AS n, MIN(attempted_at_ms) AS oldest
+         FROM watch_pairing_attempts WHERE client_key = ? AND attempted_at_ms > ?`
+    )
+    .get(clientKey, nowMs - windowMs) as { n?: number; oldest?: number | null } | undefined;
+  if (Number(failures?.n ?? 0) >= failureLimit) {
+    const oldestAttemptMs = Number(failures?.oldest ?? nowMs);
+    return {
+      ok: false,
+      reason: 'rate_limited',
+      retryAfterSeconds: Math.max(1, Math.ceil((oldestAttemptMs + windowMs - nowMs) / 1000)),
+    };
+  }
+
+  const recordFailure = () => {
+    db.prepare('INSERT INTO watch_pairing_attempts (client_key, attempted_at_ms) VALUES (?, ?)').run(
+      clientKey,
+      nowMs
+    );
+  };
+
+  const normalized = normalizePairingCode(input.code);
+  if (!/^[A-Z2-9]{6,12}$/.test(normalized)) {
+    recordFailure();
+    return { ok: false, reason: 'invalid_or_expired' };
+  }
+
+  const codeHash = hashPairingCode(normalized);
+  const row = db
+    .prepare(
+      'SELECT * FROM watch_pairing_codes WHERE code_hash = ? AND used_at IS NULL AND expires_at_ms > ?'
+    )
+    .get(codeHash, nowMs) as any;
+  if (!row) {
+    recordFailure();
+    return { ok: false, reason: 'invalid_or_expired' };
+  }
+
+  // Verify the tenant still exists before consuming the single-use code, so a
+  // server-side directory problem does not burn a valid code.
+  const tenant = getTenant(String(row.tenant_id), db);
+  if (!tenant) {
+    return { ok: false, reason: 'tenant_not_found' };
+  }
+
+  const consumed = db
+    .prepare(
+      'UPDATE watch_pairing_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at_ms > ?'
+    )
+    .run(new Date(nowMs).toISOString(), codeHash, nowMs);
+  if (Number(consumed?.changes || 0) === 0) {
+    recordFailure();
+    return { ok: false, reason: 'invalid_or_expired' };
+  }
+
+  const deviceId = `watch-${crypto.randomBytes(4).toString('hex')}`;
+  const minted = mintDeviceToken({
+    tenantId: tenant.id,
+    principalId: String(row.principal_id),
+    deviceId,
+    label: `${(input.platform || 'wearOS').slice(0, 24)}:${(input.deviceModel || row.device_label || 'Watch').slice(0, 64)}`,
+    channel: 'voice',
+    scopes: [...WATCHTALK_SECRETARY_KEY_SCOPES],
+    db,
+  });
+  return {
+    ok: true,
+    tenantId: tenant.id,
+    principalId: String(row.principal_id),
+    displayName: tenant.displayName,
+    deviceId,
+    rawToken: minted.rawToken,
+    tokenRecord: minted.record,
+  };
 }

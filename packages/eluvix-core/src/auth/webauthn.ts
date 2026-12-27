@@ -185,6 +185,30 @@ export function listWebAuthnCredentials(
   }));
 }
 
+/**
+ * Derive the WebAuthn RP ID (hostname) from an expected origin URL so the
+ * `rpIdHash` in authenticatorData is always verified alongside
+ * `clientData.origin` whenever an origin is configured, even when the
+ * caller did not pass an explicit `expectedRpId`.
+ */
+export function deriveRpIdFromOrigin(originOrUrl?: string | null): string | undefined {
+  const raw = String(originOrUrl || '').trim();
+  if (!raw) return undefined;
+  try {
+    const hostname = new URL(raw).hostname.trim().toLowerCase();
+    return hostname || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function effectiveRpId(input: { expectedOrigin?: string; expectedRpId?: string }): string | undefined {
+  return (
+    input.expectedRpId?.trim().toLowerCase() ||
+    deriveRpIdFromOrigin(input.expectedOrigin ?? process.env.ELUVIX_ORIGIN)
+  );
+}
+
 export interface WebAuthnAssertionInput {
   credentialId: string;
   challenge: string;
@@ -281,8 +305,9 @@ export function verifyAndRegisterWebAuthnCredential(
   if (authData.length < 37) {
     return { ok: false, reason: 'authenticator_data_too_short' };
   }
-  if (input.expectedRpId) {
-    const expectedRpHash = crypto.createHash('sha256').update(input.expectedRpId, 'utf8').digest();
+  const rpId = effectiveRpId(input);
+  if (rpId) {
+    const expectedRpHash = crypto.createHash('sha256').update(rpId, 'utf8').digest();
     if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
       return { ok: false, reason: 'rp_id_hash_mismatch' };
     }
@@ -408,8 +433,9 @@ export function verifyWebAuthnAssertion(input: WebAuthnAssertionInput): WebAuthn
   if (authData.length < 37) {
     return { ok: false, reason: 'authenticator_data_too_short' };
   }
-  if (input.expectedRpId) {
-    const expectedRpHash = crypto.createHash('sha256').update(input.expectedRpId, 'utf8').digest();
+  const rpId = effectiveRpId(input);
+  if (rpId) {
+    const expectedRpHash = crypto.createHash('sha256').update(rpId, 'utf8').digest();
     if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
       return { ok: false, reason: 'rp_id_hash_mismatch' };
     }

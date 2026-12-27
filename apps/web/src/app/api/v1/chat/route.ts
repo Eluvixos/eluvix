@@ -1,5 +1,6 @@
+import { inferVoiceTurnScope, ManifestError } from '@eluvixos/eluvix-core';
 import { requireBrainMemoryCaller } from '@/lib/brain-memory-routes';
-import { executeTenantChatTurn, resolveTurnManifest } from '@/lib/brain-turn';
+import { effectiveTurnScopes, executeTenantChatTurn, resolveTurnManifest } from '@/lib/brain-turn';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,17 +17,56 @@ export async function POST(req: Request) {
     );
   }
 
-  const requestedScope = typeof body?.scope === 'string' ? body.scope : 'personal';
-  const manifest = resolveTurnManifest({
-    services: caller.services,
-    principalId: caller.userId,
+  const voiceMode = body?.voiceMode === true;
+  const requestedModel =
+    typeof body?.tier === 'string'
+      ? body.tier
+      : typeof body?.model === 'string'
+        ? body.model
+        : undefined;
+  const rawScope = typeof body?.scope === 'string' ? body.scope.trim().toLowerCase() : '';
+  // Phase 8: voice turns (WatchTalk gateway) send `scope: 'auto'`; classify
+  // into cluster/health/projects/family/personal so private scopes land on
+  // their local-only templates and clamp any requested cloud tier.
+  const requestedScope =
+    !rawScope || rawScope === 'auto'
+      ? voiceMode || rawScope === 'auto'
+        ? inferVoiceTurnScope({
+            transcript: userMessage,
+            enabledScopes: caller.identity.tenant.enabledScopes,
+            assignedConnectors: caller.identity.tenant.assignedConnectors,
+          })
+        : 'personal'
+      : rawScope;
+
+  const effectiveScopes = effectiveTurnScopes({
     scopes: caller.scopes,
-    via: caller.via,
+    enabledScopes: caller.identity.tenant.enabledScopes,
+    channel: caller.channel,
     requestedScope,
-    assignedConnectors: caller.identity.tenant.assignedConnectors,
-    dailyCloudQuotaUsd: caller.identity.tenant.dailyCloudQuotaUsd,
-    manifestIdHeader: req.headers.get('x-eluvix-manifest'),
   });
+
+  let manifest;
+  try {
+    manifest = resolveTurnManifest({
+      services: caller.services,
+      principalId: caller.userId,
+      scopes: effectiveScopes,
+      via: caller.via,
+      requestedScope,
+      assignedConnectors: caller.identity.tenant.assignedConnectors,
+      dailyCloudQuotaUsd: caller.identity.tenant.dailyCloudQuotaUsd,
+      manifestIdHeader: req.headers.get('x-eluvix-manifest'),
+    });
+  } catch (err) {
+    if (err instanceof ManifestError) {
+      return new Response(
+        JSON.stringify({ error: { code: err.code, message: err.message } }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw err;
+  }
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
@@ -42,7 +82,10 @@ export async function POST(req: Request) {
           userMessage,
           requestedScope,
           manifestIdHeader: manifest.id,
-          voiceMode: body?.voiceMode === true,
+          voiceMode,
+          requestedModel,
+          enabledScopes: caller.identity.tenant.enabledScopes,
+          channel: caller.channel,
           onEvent: (ev) => {
             controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
           },
