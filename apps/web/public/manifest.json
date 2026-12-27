@@ -1,0 +1,8 @@
+{
+  "name": "Eluvix Mobile Quick Dashboard",
+  "short_name": "Eluvix",
+  "start_url": "/mobile",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#4f46e5"
+}

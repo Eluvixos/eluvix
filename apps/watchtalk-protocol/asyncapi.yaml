@@ -1,0 +1,19 @@
+asyncapi: 3.0.0
+info:
+  title: Eluvix WatchTalk Realtime Voice & Push Multiplexer
+  version: 2.0.0
+servers:
+  local:
+    host: 127.0.0.1:3591
+    protocol: wss
+    description: Full-duplex 16kHz Opus + JSON control stream (elx_brain_<tenant>_watch)
+channels:
+  voice:
+    address: /v1/voice
+    messages:
+      audioFrame:
+        contentType: audio/opus
+      bargeIn:
+        contentType: application/json
+      complications:
+        contentType: application/json

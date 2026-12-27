@@ -8,6 +8,12 @@ importers:
 
   .: {}
 
+  apps/watchtalk-protocol:
+    devDependencies:
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
   apps/web:
     dependencies:
       '@eluvixos/eluvix-core':
@@ -32,6 +38,12 @@ importers:
       '@types/react-dom':
         specifier: ^19.0.0
         version: 19.3.0(@types/react@19.3.4)
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
+  packages/client-sdk:
+    devDependencies:
       typescript:
         specifier: ^5.7.3
         version: 5.9.3

@@ -9,6 +9,7 @@ export * from './secretary/runtime.js';
 export * from './secretary/embeddings.js';
 export * from './policy/index.js';
 export * from './orchestration/index.js';
+export * from './realtime/index.js';
 export * from './storage/index.js';
 export * from './auth/index.js';
 export * from './briefings.js';
