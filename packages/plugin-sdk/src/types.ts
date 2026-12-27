@@ -7,6 +7,7 @@ import type {
   ModelCeiling,
   ScopeId,
   ScopeManifest,
+  SqliteDb,
 } from '@eluvixos/eluvix-core';
 
 export interface TenantConnectorContext {
@@ -14,6 +15,21 @@ export interface TenantConnectorContext {
   principalId: string;
   manifest?: ScopeManifest;
   config: Record<string, unknown>;
+  /** Optional tenant SQLite vault DB for local-only plugins (e.g. FitDjinn). */
+  db?: SqliteDb;
+  /** Optional per-tenant data directory (e.g. default Markdown vault root). */
+  tenantDataDir?: string;
+  /** Optional callback into the tenant's OrchestrationBus for delegation tools. */
+  dispatchWorkOrder?: (input: {
+    domain: string;
+    title: string;
+    detail: string;
+    scope?: string;
+  }) => Promise<Record<string, unknown>>;
+  /** Optional callback to update tenant daily cloud quota USD. */
+  updateTenantCloudQuota?: (maxDailyUsd: number) => void;
+  /** Optional Router API key unwrapped for the tenant. */
+  routerApiKey?: string;
   fetchImpl?: typeof fetch;
   now?: Date;
 }
@@ -23,6 +39,8 @@ export interface PluginToolDefinition {
   description: string;
   parameters: Record<string, unknown>;
   approval: 'none' | 'voice' | 'tap';
+  /** Canonical approval/write-adapter action kind (e.g. `email-send-external`). */
+  actionKind?: string;
   destructiveHint?: boolean;
   execute: (args: Record<string, unknown>, ctx: TenantConnectorContext) => Promise<unknown>;
 }

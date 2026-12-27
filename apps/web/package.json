@@ -8,7 +8,16 @@
     "start": "node server.mjs"
   },
   "dependencies": {
+    "@eluvixos/client-sdk": "workspace:*",
     "@eluvixos/eluvix-core": "workspace:*",
+    "@eluvixos/plugin-cluster-telemetry": "workspace:*",
+    "@eluvixos/plugin-eluvixos-vigilante": "workspace:*",
+    "@eluvixos/plugin-email-inbox": "workspace:*",
+    "@eluvixos/plugin-fitdjinn": "workspace:*",
+    "@eluvixos/plugin-markdown-vault": "workspace:*",
+    "@eluvixos/plugin-matrix": "workspace:*",
+    "@eluvixos/plugin-openproject": "workspace:*",
+    "@eluvixos/plugin-sdk": "workspace:*",
     "next": "^16.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

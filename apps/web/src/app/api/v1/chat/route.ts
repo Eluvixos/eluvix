@@ -1,8 +1,5 @@
-import {
-  executeExecutiveTurn,
-  mintScopeManifest,
-} from '@eluvixos/eluvix-core';
 import { requireBrainMemoryCaller } from '@/lib/brain-memory-routes';
+import { executeTenantChatTurn, resolveTurnManifest } from '@/lib/brain-turn';
 
 export const dynamic = 'force-dynamic';
 
@@ -13,28 +10,38 @@ export async function POST(req: Request) {
   const body = await req.json().catch(() => ({}));
   const userMessage = String(body?.message || body?.prompt || '').trim();
   if (!userMessage) {
-    return new Response(JSON.stringify({ error: { code: 'invalid_input', message: 'message is required' } }), {
-      status: 400,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return new Response(
+      JSON.stringify({ error: { code: 'invalid_input', message: 'message is required' } }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    );
   }
 
-  const { manifest } = mintScopeManifest({
-    identity: { userId: caller.userId, scopes: caller.scopes, via: caller.via },
-    scope: typeof body?.scope === 'string' ? body.scope : 'personal',
-    store: caller.services.manifestStore,
+  const requestedScope = typeof body?.scope === 'string' ? body.scope : 'personal';
+  const manifest = resolveTurnManifest({
+    services: caller.services,
+    principalId: caller.userId,
+    scopes: caller.scopes,
+    via: caller.via,
+    requestedScope,
+    assignedConnectors: caller.identity.tenant.assignedConnectors,
+    dailyCloudQuotaUsd: caller.identity.tenant.dailyCloudQuotaUsd,
+    manifestIdHeader: req.headers.get('x-eluvix-manifest'),
   });
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
       try {
-        await executeExecutiveTurn({
+        await executeTenantChatTurn({
           tenantId: caller.tenantId,
           principalId: caller.userId,
-          manifest,
+          scopes: caller.scopes,
+          via: caller.via,
+          assignedConnectors: caller.identity.tenant.assignedConnectors,
+          dailyCloudQuotaUsd: caller.identity.tenant.dailyCloudQuotaUsd,
           userMessage,
-          approvalService: caller.services.approvalService,
+          requestedScope,
+          manifestIdHeader: manifest.id,
           voiceMode: body?.voiceMode === true,
           onEvent: (ev) => {
             controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));

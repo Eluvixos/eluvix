@@ -5,7 +5,12 @@
  * (< 45s urgent alert), nftables/XDP drops, BPF-LSM Ring-0 blocks,
  * Vigilante 12-module SOC findings, and Rosenpass PQ-WireGuard peers.
  */
-import { validateUpstreamHttpEndpoint, type ConnectorSummary } from '@eluvixos/eluvix-core';
+import {
+  fetchWithPinnedDnsAndRedirects,
+  resolveUpstreamSecret,
+  validateUpstreamHttpEndpoint,
+  type ConnectorSummary,
+} from '@eluvixos/eluvix-core';
 import type { EluvixCapabilityPlugin, TenantConnectorContext } from '@eluvixos/plugin-sdk';
 
 export interface EluvixOsStatusSnapshot {
@@ -19,18 +24,81 @@ export interface EluvixOsStatusSnapshot {
   wireguardPeersTotal: number;
 }
 
-async function fetchStatus(ctx: TenantConnectorContext): Promise<EluvixOsStatusSnapshot | null> {
-  const baseUrl = String(ctx.config.baseUrl || '').trim();
-  if (!baseUrl) return null;
-  const valid = await validateUpstreamHttpEndpoint(baseUrl, { allowLoopbackAndLan: true });
+function resolveBaseUrl(ctx: TenantConnectorContext): string {
+  return String(ctx.config.baseUrl || process.env.ELUVIXOS_API_URL || '').trim().replace(/\/+$/, '');
+}
+
+async function resolveHeaders(ctx: TenantConnectorContext): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'x-eluvix-hops': '1',
+    'Content-Type': 'application/json',
+  };
+  const tokenRaw =
+    typeof ctx.config.apiToken === 'string' && ctx.config.apiToken.trim()
+      ? ctx.config.apiToken
+      : typeof ctx.config.apiTokenRef === 'string' && ctx.config.apiTokenRef.trim()
+        ? ctx.config.apiTokenRef
+        : process.env.ELUVIXOS_API_TOKEN || '';
+  if (tokenRaw) {
+    const token = await resolveUpstreamSecret(tokenRaw).catch(() => tokenRaw);
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+async function pinnedJsonRequest(
+  ctx: TenantConnectorContext,
+  url: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  const valid = await validateUpstreamHttpEndpoint(url, { allowLoopbackAndLan: true });
   if (!valid.ok) throw new Error(`Invalid EluvixOS endpoint: ${valid.reason}`);
-  const fetchFn = ctx.fetchImpl ?? globalThis.fetch;
-  const res = await fetchFn(`${baseUrl.replace(/\/+$/, '')}/api/v1/status`, {
-    headers: { 'x-eluvix-hops': '1' },
-    signal: AbortSignal.timeout(5000),
+  if (ctx.fetchImpl) {
+    return ctx.fetchImpl(url, { ...init, signal: init.signal ?? AbortSignal.timeout(5000) });
+  }
+  return fetchWithPinnedDnsAndRedirects(url, {
+    ...init,
+    allowLoopbackAndLan: true,
+    signal: init.signal ?? AbortSignal.timeout(5000),
+  });
+}
+
+async function fetchStatus(ctx: TenantConnectorContext): Promise<EluvixOsStatusSnapshot | null> {
+  const baseUrl = resolveBaseUrl(ctx);
+  if (!baseUrl) return null;
+  const headers = await resolveHeaders(ctx);
+  const res = await pinnedJsonRequest(ctx, `${baseUrl}/api/v1/status`, {
+    method: 'GET',
+    headers,
   });
   if (!res.ok) return null;
   return (await res.json()) as EluvixOsStatusSnapshot;
+}
+
+async function postAction(
+  ctx: TenantConnectorContext,
+  endpointPath: string,
+  body: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const baseUrl = resolveBaseUrl(ctx);
+  if (!baseUrl) {
+    throw new Error('eluvixos-vigilante baseUrl is not configured (set config.baseUrl or ELUVIXOS_API_URL).');
+  }
+  const headers = await resolveHeaders(ctx);
+  const res = await pinnedJsonRequest(ctx, `${baseUrl}${endpointPath}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  const text = await res.text().catch(() => '');
+  if (!res.ok) {
+    throw new Error(`EluvixOS ${endpointPath} failed with HTTP ${res.status}: ${text.slice(0, 240)}`);
+  }
+  try {
+    return text ? (JSON.parse(text) as Record<string, unknown>) : { ok: true, status: res.status };
+  } catch {
+    return { ok: true, status: res.status, body: text.slice(0, 240) };
+  }
 }
 
 export const eluvixOsVigilantePlugin: EluvixCapabilityPlugin = {
@@ -40,7 +108,11 @@ export const eluvixOsVigilantePlugin: EluvixCapabilityPlugin = {
   minimumModelCeiling: 'lan',
   configSchema: {
     type: 'object',
-    properties: { baseUrl: { type: 'string' }, apiTokenRef: { type: 'string' } },
+    properties: {
+      baseUrl: { type: 'string' },
+      apiToken: { type: 'string' },
+      apiTokenRef: { type: 'string' },
+    },
   },
   async summary(ctx): Promise<ConnectorSummary> {
     const asOf = (ctx.now ?? new Date()).toISOString();
@@ -67,12 +139,13 @@ export const eluvixOsVigilantePlugin: EluvixCapabilityPlugin = {
     if (snap.bpfLsmBlocks > 0) {
       blockers.push(`${snap.bpfLsmBlocks} Ring-0 BPF-LSM block(s) detected`);
     }
+    const findings = Array.isArray(snap.vigilanteFindings) ? snap.vigilanteFindings : [];
     return {
       connectorId: 'eluvixos-vigilante',
       domain: 'secops',
       status: 'ok',
-      headline: `${snap.hostname} (${snap.version}): WG ${snap.wireguardPeersUp}/${snap.wireguardPeersTotal}, XDP drops ${snap.xdpDropsPerSec}/s, Vigilante ${snap.vigilanteFindings.length} finding(s).`,
-      deltas: snap.vigilanteFindings.slice(0, 5).map((f) => `[${f.severity}] ${f.title}`),
+      headline: `${snap.hostname} (${snap.version}): WG ${snap.wireguardPeersUp}/${snap.wireguardPeersTotal}, XDP drops ${snap.xdpDropsPerSec}/s, Vigilante ${findings.length} finding(s).`,
+      deltas: findings.slice(0, 5).map((f) => `[${f.severity}] ${f.title}`),
       blockers,
       nextActions,
       asOf,
@@ -116,34 +189,47 @@ export const eluvixOsVigilantePlugin: EluvixCapabilityPlugin = {
       description: 'Confirm a pending EluvixOS Commit-Confirm transaction (Passkey tap required).',
       parameters: { type: 'object', properties: { host: { type: 'string' } }, required: ['host'] },
       approval: 'tap',
+      actionKind: 'eluvixos-confirm-commit',
       destructiveHint: true,
-      execute: async (args) => ({ staged: true, action: 'eluvixos-confirm-commit', host: args.host }),
+      execute: async (args, ctx) => postAction(ctx, '/api/v1/commit/confirm', { host: args.host }),
     },
     {
       name: 'eluvixos_revert_last_good',
       description: 'Revert EluvixOS to last-known-good state (Passkey tap required).',
       parameters: { type: 'object', properties: { host: { type: 'string' } }, required: ['host'] },
       approval: 'tap',
+      actionKind: 'eluvixos-revert-last-good',
       destructiveHint: true,
-      execute: async (args) => ({ staged: true, action: 'eluvixos-revert-last-good', host: args.host }),
+      execute: async (args, ctx) => postAction(ctx, '/api/v1/commit/revert', { host: args.host }),
     },
     {
       name: 'vigilante_quarantine_ip',
-      description: 'Quarantine a hostile IP address via nftables/XDP (tap or temporary 15m voice block).',
+      description: 'Quarantine a hostile IP address via nftables/XDP (Passkey tap required).',
       parameters: {
         type: 'object',
         properties: { ip: { type: 'string' }, durationMinutes: { type: 'number' } },
         required: ['ip'],
       },
       approval: 'tap',
+      actionKind: 'vigilante-quarantine-ip',
       destructiveHint: true,
-      execute: async (args) => ({ staged: true, action: 'vigilante-quarantine-ip', ip: args.ip, durationMinutes: args.durationMinutes ?? 15 }),
+      execute: async (args, ctx) =>
+        postAction(ctx, '/api/v1/firewall/quarantine', {
+          ip: String(args.ip || ''),
+          durationMinutes: Number(args.durationMinutes ?? 15),
+        }),
     },
   ],
   writeAdapters: {
-    'eluvixos-confirm-commit': async (payload) => ({ ok: true, action: 'eluvixos-confirm-commit', payload }),
-    'eluvixos-revert-last-good': async (payload) => ({ ok: true, action: 'eluvixos-revert-last-good', payload }),
-    'vigilante-quarantine-ip': async (payload) => ({ ok: true, action: 'vigilante-quarantine-ip', payload }),
+    'eluvixos-confirm-commit': async (payload, ctx) =>
+      postAction(ctx, '/api/v1/commit/confirm', { host: payload.host }),
+    'eluvixos-revert-last-good': async (payload, ctx) =>
+      postAction(ctx, '/api/v1/commit/revert', { host: payload.host }),
+    'vigilante-quarantine-ip': async (payload, ctx) =>
+      postAction(ctx, '/api/v1/firewall/quarantine', {
+        ip: String(payload.ip || ''),
+        durationMinutes: Number(payload.durationMinutes ?? 15),
+      }),
   },
   triggers: [
     {

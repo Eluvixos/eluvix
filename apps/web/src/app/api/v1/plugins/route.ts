@@ -1,27 +1,44 @@
 import { NextResponse } from 'next/server';
 import { requireBrainCaller } from '@/lib/brain-auth';
+import { getTenantServices } from '@/lib/brain-services';
 
 export const dynamic = 'force-dynamic';
-
-const PLUGIN_CATALOG = [
-  { id: 'eluvixos-vigilante', domain: 'secops', defaultScope: 'cluster', minimumModelCeiling: 'lan' },
-  { id: 'cluster-telemetry', domain: 'cluster', defaultScope: 'cluster', minimumModelCeiling: 'lan' },
-  { id: 'fitdjinn', domain: 'health', defaultScope: 'health', minimumModelCeiling: 'local-only' },
-  { id: 'openproject', domain: 'projects', defaultScope: 'projects', minimumModelCeiling: 'lan' },
-  { id: 'matrix', domain: 'personal', defaultScope: 'personal', minimumModelCeiling: 'local-only' },
-  { id: 'markdown-vault', domain: 'personal', defaultScope: 'personal', minimumModelCeiling: 'local-only' },
-  { id: 'email-inbox', domain: 'personal', defaultScope: 'personal', minimumModelCeiling: 'lan' },
-];
 
 export async function GET(req: Request) {
   const auth = await requireBrainCaller(req);
   if (!auth.ok) return auth.response;
-  const assigned = new Set(auth.caller.tenant.assignedConnectors.map((c) => c.toLowerCase()));
+
+  const svc = getTenantServices(auth.caller.tenantId);
+  const plugins = svc.pluginRegistry.listForTenant(auth.caller.tenant.assignedConnectors);
+  const summaries = await Promise.all(
+    plugins.map(async (p) => {
+      const ctx = svc.buildPluginContext(p.id, auth.caller.principalId);
+      const summary = await p.summary(ctx).catch((err) => ({
+        connectorId: p.id,
+        domain: p.domain,
+        status: 'unavailable' as const,
+        headline: err instanceof Error ? err.message : 'plugin_error',
+        deltas: [],
+        blockers: [],
+        nextActions: [],
+        asOf: new Date().toISOString(),
+        source: p.id,
+      }));
+      return {
+        id: p.id,
+        domain: p.domain,
+        defaultScope: p.defaultScope,
+        minimumModelCeiling: p.minimumModelCeiling,
+        enabled: true,
+        configSchema: p.configSchema,
+        tools: p.tools.map((t) => ({ name: t.name, description: t.description, approval: t.approval })),
+        summary,
+      };
+    })
+  );
+
   return NextResponse.json({
     tenantId: auth.caller.tenantId,
-    plugins: PLUGIN_CATALOG.filter((p) => assigned.has(p.id)).map((p) => ({
-      ...p,
-      enabled: true,
-    })),
+    plugins: summaries,
   });
 }

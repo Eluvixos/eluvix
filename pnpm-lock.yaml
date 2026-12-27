@@ -16,9 +16,36 @@ importers:
 
   apps/web:
     dependencies:
+      '@eluvixos/client-sdk':
+        specifier: workspace:*
+        version: link:../../packages/client-sdk
       '@eluvixos/eluvix-core':
         specifier: workspace:*
         version: link:../../packages/eluvix-core
+      '@eluvixos/plugin-cluster-telemetry':
+        specifier: workspace:*
+        version: link:../../plugins/02-cluster-telemetry
+      '@eluvixos/plugin-eluvixos-vigilante':
+        specifier: workspace:*
+        version: link:../../plugins/01-eluvixos-vigilante
+      '@eluvixos/plugin-email-inbox':
+        specifier: workspace:*
+        version: link:../../plugins/07-email-inbox
+      '@eluvixos/plugin-fitdjinn':
+        specifier: workspace:*
+        version: link:../../plugins/03-fitdjinn
+      '@eluvixos/plugin-markdown-vault':
+        specifier: workspace:*
+        version: link:../../plugins/06-markdown-vault
+      '@eluvixos/plugin-matrix':
+        specifier: workspace:*
+        version: link:../../plugins/05-matrix
+      '@eluvixos/plugin-openproject':
+        specifier: workspace:*
+        version: link:../../plugins/04-openproject
+      '@eluvixos/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
       next:
         specifier: ^16.0.0
         version: 16.5.3(@types/node@22.20.8)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)

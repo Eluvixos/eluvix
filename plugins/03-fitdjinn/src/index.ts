@@ -1,11 +1,21 @@
 /**
  * Priority 3 Plugin: `fitdjinn` (`health`, HARD-PINNED `local-only`).
  *
- * Bidirectional sync with `fitdjinn_main`: daily kcal & macro targets,
- * Bluetooth nutrition scale weighed food logs, hydration, weight trend,
- * workouts, and sleep/recovery score. Zero cloud egress or Billama probes.
+ * Dual local-only real I/O:
+ *   (a) Local FitDjinn HTTP daemon (`config.apiUrl` / `FITDJINN_API_URL`)
+ *       validated as loopback/LAN via SSRF guard.
+ *   (b) Built-in local SQLite ledger (`fitdjinn_logs` & `fitdjinn_targets`)
+ *       inside the tenant's physical vault DB (`ctx.db`) or `config.sqlitePath`.
+ * Zero cloud egress or Billama probes.
  */
-import type { ConnectorSummary } from '@eluvixos/eluvix-core';
+import crypto from 'node:crypto';
+import {
+  fetchWithPinnedDnsAndRedirects,
+  openSqliteFile,
+  validateUpstreamHttpEndpoint,
+  type ConnectorSummary,
+  type SqliteDb,
+} from '@eluvixos/eluvix-core';
 import type { EluvixCapabilityPlugin, TenantConnectorContext } from '@eluvixos/plugin-sdk';
 
 export interface FitDjinnSnapshot {
@@ -18,6 +28,277 @@ export interface FitDjinnSnapshot {
   weightLbs?: number;
   hydrationOz?: number;
   sleepScore?: number;
+  sourceMode: 'http-daemon' | 'sqlite-ledger';
+}
+
+const FITDJINN_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS fitdjinn_logs (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    day TEXT NOT NULL,
+    name TEXT,
+    grams REAL,
+    kcal REAL DEFAULT 0,
+    protein_g REAL DEFAULT 0,
+    carbs_g REAL DEFAULT 0,
+    fat_g REAL DEFAULT 0,
+    weight_lbs REAL,
+    duration_min REAL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_fitdjinn_logs_tenant_day ON fitdjinn_logs(tenant_id, day);
+
+  CREATE TABLE IF NOT EXISTS fitdjinn_targets (
+    tenant_id TEXT PRIMARY KEY,
+    kcal_target REAL NOT NULL DEFAULT 2200,
+    protein_target_g REAL NOT NULL DEFAULT 180,
+    carbs_target_g REAL NOT NULL DEFAULT 200,
+    fat_target_g REAL NOT NULL DEFAULT 70,
+    updated_at TEXT NOT NULL
+  );
+`;
+
+const extraDbCache = new Map<string, SqliteDb>();
+
+function getFitDjinnDb(ctx: TenantConnectorContext): SqliteDb | null {
+  if (ctx.db) {
+    ctx.db.exec(FITDJINN_SCHEMA_SQL);
+    return ctx.db;
+  }
+  const customPath = typeof ctx.config.sqlitePath === 'string' ? ctx.config.sqlitePath.trim() : '';
+  if (!customPath) return null;
+  let db = extraDbCache.get(customPath);
+  if (!db) {
+    db = openSqliteFile(customPath, (d) => d.exec(FITDJINN_SCHEMA_SQL));
+    extraDbCache.set(customPath, db);
+  }
+  return db;
+}
+
+function todayKey(now?: Date): string {
+  return (now ?? new Date()).toISOString().slice(0, 10);
+}
+
+function readSqliteSnapshot(db: SqliteDb, tenantId: string, now?: Date): FitDjinnSnapshot {
+  const day = todayKey(now);
+  const tRow = db
+    .prepare('SELECT * FROM fitdjinn_targets WHERE tenant_id = ?')
+    .get(tenantId.toLowerCase()) as any;
+  const sums = db
+    .prepare(
+      `SELECT COALESCE(SUM(kcal),0) AS kcal,
+              COALESCE(SUM(protein_g),0) AS protein,
+              COALESCE(SUM(carbs_g),0) AS carbs,
+              COALESCE(SUM(fat_g),0) AS fat
+       FROM fitdjinn_logs
+       WHERE tenant_id = ? AND day = ? AND kind = 'food'`
+    )
+    .get(tenantId.toLowerCase(), day) as any;
+  const weightRow = db
+    .prepare(
+      `SELECT weight_lbs FROM fitdjinn_logs
+       WHERE tenant_id = ? AND kind = 'weight' AND weight_lbs IS NOT NULL
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(tenantId.toLowerCase()) as any;
+
+  return {
+    kcalLogged: Math.round(Number(sums?.kcal ?? 0)),
+    kcalTarget: Math.round(Number(tRow?.kcal_target ?? 2200)),
+    proteinGrams: Math.round(Number(sums?.protein ?? 0)),
+    proteinTargetGrams: Math.round(Number(tRow?.protein_target_g ?? 180)),
+    carbsGrams: Math.round(Number(sums?.carbs ?? 0)),
+    fatGrams: Math.round(Number(sums?.fat ?? 0)),
+    weightLbs: weightRow?.weight_lbs != null ? Number(weightRow.weight_lbs) : undefined,
+    sourceMode: 'sqlite-ledger',
+  };
+}
+
+async function fetchDaemon(
+  ctx: TenantConnectorContext,
+  endpointPath: string,
+  init: RequestInit = {}
+): Promise<Response | null> {
+  const apiUrl = String(ctx.config.apiUrl || process.env.FITDJINN_API_URL || '').trim().replace(/\/+$/, '');
+  if (!apiUrl) return null;
+  const valid = await validateUpstreamHttpEndpoint(apiUrl, { allowLoopbackAndLan: true });
+  if (!valid.ok) throw new Error(`Invalid FitDjinn local apiUrl: ${valid.reason}`);
+  const headers = {
+    'Content-Type': 'application/json',
+    'x-eluvix-hops': '1',
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  if (ctx.fetchImpl) {
+    return ctx.fetchImpl(`${apiUrl}${endpointPath}`, { ...init, headers, signal: AbortSignal.timeout(4000) });
+  }
+  return fetchWithPinnedDnsAndRedirects(`${apiUrl}${endpointPath}`, {
+    ...init,
+    headers,
+    allowLoopbackAndLan: true,
+    signal: AbortSignal.timeout(4000),
+  });
+}
+
+async function loadSnapshot(ctx: TenantConnectorContext): Promise<FitDjinnSnapshot | null> {
+  const res = await fetchDaemon(ctx, '/api/v1/daily-summary').catch(() => null);
+  if (res?.ok) {
+    const json = (await res.json()) as Partial<FitDjinnSnapshot>;
+    return {
+      kcalLogged: Number(json.kcalLogged ?? 0),
+      kcalTarget: Number(json.kcalTarget ?? 2200),
+      proteinGrams: Number(json.proteinGrams ?? 0),
+      proteinTargetGrams: Number(json.proteinTargetGrams ?? 180),
+      carbsGrams: Number(json.carbsGrams ?? 0),
+      fatGrams: Number(json.fatGrams ?? 0),
+      weightLbs: json.weightLbs,
+      hydrationOz: json.hydrationOz,
+      sleepScore: json.sleepScore,
+      sourceMode: 'http-daemon',
+    };
+  }
+  const db = getFitDjinnDb(ctx);
+  if (db) return readSqliteSnapshot(db, ctx.tenantId, ctx.now);
+  return null;
+}
+
+async function logFood(
+  ctx: TenantConnectorContext,
+  args: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const id = `fd_${crypto.randomBytes(6).toString('hex')}`;
+  const now = ctx.now ?? new Date();
+  const entry = {
+    id,
+    name: String(args.name || 'Meal').slice(0, 120),
+    grams: args.grams !== undefined ? Number(args.grams) : null,
+    kcal: Number(args.kcal ?? 0),
+    protein: Number(args.protein ?? 0),
+    carbs: Number(args.carbs ?? 0),
+    fat: Number(args.fat ?? 0),
+  };
+  const db = getFitDjinnDb(ctx);
+  if (db) {
+    db.prepare(
+      `INSERT INTO fitdjinn_logs (id, tenant_id, kind, day, name, grams, kcal, protein_g, carbs_g, fat_g, created_at)
+       VALUES (?, ?, 'food', ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      ctx.tenantId.toLowerCase(),
+      todayKey(now),
+      entry.name,
+      entry.grams,
+      entry.kcal,
+      entry.protein,
+      entry.carbs,
+      entry.fat,
+      now.toISOString()
+    );
+  }
+  const daemonRes = await fetchDaemon(ctx, '/api/v1/food', {
+    method: 'POST',
+    body: JSON.stringify(entry),
+  }).catch(() => null);
+  if (!db && !daemonRes?.ok) {
+    throw new Error('FitDjinn has neither a local SQLite DB nor a reachable local apiUrl.');
+  }
+  return { ok: true, localOnly: true, action: 'fitdjinn-log-food', entry, syncedDaemon: Boolean(daemonRes?.ok) };
+}
+
+async function logWeight(
+  ctx: TenantConnectorContext,
+  args: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const id = `fdw_${crypto.randomBytes(6).toString('hex')}`;
+  const weightLbs = Number(args.weightLbs);
+  if (!Number.isFinite(weightLbs) || weightLbs <= 0) {
+    throw new Error('weightLbs must be a positive number.');
+  }
+  const now = ctx.now ?? new Date();
+  const db = getFitDjinnDb(ctx);
+  if (db) {
+    db.prepare(
+      `INSERT INTO fitdjinn_logs (id, tenant_id, kind, day, weight_lbs, created_at)
+       VALUES (?, ?, 'weight', ?, ?, ?)`
+    ).run(id, ctx.tenantId.toLowerCase(), todayKey(now), weightLbs, now.toISOString());
+  }
+  const daemonRes = await fetchDaemon(ctx, '/api/v1/weight', {
+    method: 'POST',
+    body: JSON.stringify({ id, weightLbs }),
+  }).catch(() => null);
+  if (!db && !daemonRes?.ok) {
+    throw new Error('FitDjinn has neither a local SQLite DB nor a reachable local apiUrl.');
+  }
+  return { ok: true, localOnly: true, action: 'fitdjinn-log-weight', id, weightLbs, syncedDaemon: Boolean(daemonRes?.ok) };
+}
+
+async function logWorkout(
+  ctx: TenantConnectorContext,
+  args: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const id = `fdwk_${crypto.randomBytes(6).toString('hex')}`;
+  const title = String(args.title || 'Workout').slice(0, 120);
+  const durationMinutes = Number(args.durationMinutes ?? 0);
+  const now = ctx.now ?? new Date();
+  const db = getFitDjinnDb(ctx);
+  if (db) {
+    db.prepare(
+      `INSERT INTO fitdjinn_logs (id, tenant_id, kind, day, name, duration_min, created_at)
+       VALUES (?, ?, 'workout', ?, ?, ?, ?)`
+    ).run(id, ctx.tenantId.toLowerCase(), todayKey(now), title, durationMinutes, now.toISOString());
+  }
+  const daemonRes = await fetchDaemon(ctx, '/api/v1/workout', {
+    method: 'POST',
+    body: JSON.stringify({ id, title, durationMinutes }),
+  }).catch(() => null);
+  if (!db && !daemonRes?.ok) {
+    throw new Error('FitDjinn has neither a local SQLite DB nor a reachable local apiUrl.');
+  }
+  return { ok: true, localOnly: true, action: 'fitdjinn-log-workout', id, title, durationMinutes, syncedDaemon: Boolean(daemonRes?.ok) };
+}
+
+async function adjustMacroTargets(
+  ctx: TenantConnectorContext,
+  payload: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const now = ctx.now ?? new Date();
+  const db = getFitDjinnDb(ctx);
+  let kcalTarget = Number(payload.kcalTarget ?? 2200);
+  let proteinTargetGrams = Number(payload.proteinTargetGrams ?? 180);
+  let carbsTargetGrams = Number(payload.carbsTargetGrams ?? 200);
+  let fatTargetGrams = Number(payload.fatTargetGrams ?? 70);
+  if (db) {
+    const prev = readSqliteSnapshot(db, ctx.tenantId, now);
+    if (payload.kcalTarget === undefined) kcalTarget = prev.kcalTarget;
+    if (payload.proteinTargetGrams === undefined) proteinTargetGrams = prev.proteinTargetGrams;
+    db.prepare(
+      `INSERT INTO fitdjinn_targets (tenant_id, kcal_target, protein_target_g, carbs_target_g, fat_target_g, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(tenant_id) DO UPDATE SET
+         kcal_target = excluded.kcal_target,
+         protein_target_g = excluded.protein_target_g,
+         carbs_target_g = excluded.carbs_target_g,
+         fat_target_g = excluded.fat_target_g,
+         updated_at = excluded.updated_at`
+    ).run(ctx.tenantId.toLowerCase(), kcalTarget, proteinTargetGrams, carbsTargetGrams, fatTargetGrams, now.toISOString());
+  }
+  const daemonRes = await fetchDaemon(ctx, '/api/v1/targets', {
+    method: 'PUT',
+    body: JSON.stringify({ kcalTarget, proteinTargetGrams, carbsTargetGrams, fatTargetGrams }),
+  }).catch(() => null);
+  if (!db && !daemonRes?.ok) {
+    throw new Error('FitDjinn has neither a local SQLite DB nor a reachable local apiUrl.');
+  }
+  return {
+    ok: true,
+    localOnly: true,
+    action: 'fitdjinn-adjust-macro-targets',
+    kcalTarget,
+    proteinTargetGrams,
+    carbsTargetGrams,
+    fatTargetGrams,
+    syncedDaemon: Boolean(daemonRes?.ok),
+  };
 }
 
 export const fitDjinnPlugin: EluvixCapabilityPlugin = {
@@ -31,14 +312,20 @@ export const fitDjinnPlugin: EluvixCapabilityPlugin = {
   },
   async summary(ctx: TenantConnectorContext): Promise<ConnectorSummary> {
     const asOf = (ctx.now ?? new Date()).toISOString();
-    const snap = (ctx.config.snapshot ?? {
-      kcalLogged: 0,
-      kcalTarget: 2200,
-      proteinGrams: 0,
-      proteinTargetGrams: 180,
-      carbsGrams: 0,
-      fatGrams: 0,
-    }) as FitDjinnSnapshot;
+    const snap = await loadSnapshot(ctx);
+    if (!snap) {
+      return {
+        connectorId: 'fitdjinn',
+        domain: 'health',
+        status: 'unavailable',
+        headline: 'FitDjinn local ledger or API daemon not configured.',
+        deltas: [],
+        blockers: [],
+        nextActions: ['Configure local apiUrl or bind tenant SQLite vault DB.'],
+        asOf,
+        source: 'fitdjinn',
+      };
+    }
     const proteinGap = Math.max(0, snap.proteinTargetGrams - snap.proteinGrams);
     return {
       connectorId: 'fitdjinn',
@@ -49,7 +336,7 @@ export const fitDjinnPlugin: EluvixCapabilityPlugin = {
       blockers: [],
       nextActions: proteinGap >= 40 ? [`Protein gap: ${proteinGap}g remaining before dinner.`] : [],
       asOf,
-      source: 'fitdjinn',
+      source: `fitdjinn:${snap.sourceMode}`,
     };
   },
   buildSources(ctx) {
@@ -68,9 +355,8 @@ export const fitDjinnPlugin: EluvixCapabilityPlugin = {
               kind: 'live',
               capturedAt: sum.asOf,
               checkedAt: sum.asOf,
-              confidence: 0.98,
+              confidence: sum.status === 'ok' ? 0.98 : 0.3,
               // HARD LOCK: sensitivity=health forces effectiveModelCeiling='local-only'
-              // and triggers stop-and-ask when hasLocalModel === false.
               sensitivity: 'health',
               text: [sum.headline, ...sum.deltas, ...sum.nextActions].join('\n'),
               citation: `fitdjinn@${sum.asOf}`,
@@ -86,43 +372,66 @@ export const fitDjinnPlugin: EluvixCapabilityPlugin = {
       description: 'Log a weighed food or meal entry locally (autonomous/voice allowed).',
       parameters: {
         type: 'object',
-        properties: { name: { type: 'string' }, grams: { type: 'number' }, kcal: { type: 'number' }, protein: { type: 'number' } },
+        properties: {
+          name: { type: 'string' },
+          grams: { type: 'number' },
+          kcal: { type: 'number' },
+          protein: { type: 'number' },
+          carbs: { type: 'number' },
+          fat: { type: 'number' },
+        },
         required: ['name', 'kcal'],
       },
       approval: 'none',
+      actionKind: 'fitdjinn-log-food',
       destructiveHint: false,
-      execute: async (args) => ({ ok: true, localOnly: true, action: 'fitdjinn-log-food', entry: args }),
+      execute: async (args, ctx) => logFood(ctx, args),
     },
     {
       name: 'fitdjinn_log_weight',
       description: 'Log a body weight measurement locally.',
       parameters: { type: 'object', properties: { weightLbs: { type: 'number' } }, required: ['weightLbs'] },
       approval: 'none',
+      actionKind: 'fitdjinn-log-weight',
       destructiveHint: false,
-      execute: async (args) => ({ ok: true, localOnly: true, action: 'fitdjinn-log-weight', ...args }),
+      execute: async (args, ctx) => logWeight(ctx, args),
     },
     {
       name: 'fitdjinn_log_workout',
       description: 'Log a completed workout session locally.',
-      parameters: { type: 'object', properties: { title: { type: 'string' }, durationMinutes: { type: 'number' } }, required: ['title'] },
+      parameters: {
+        type: 'object',
+        properties: { title: { type: 'string' }, durationMinutes: { type: 'number' } },
+        required: ['title'],
+      },
       approval: 'none',
+      actionKind: 'fitdjinn-log-workout',
       destructiveHint: false,
-      execute: async (args) => ({ ok: true, localOnly: true, action: 'fitdjinn-log-workout', ...args }),
+      execute: async (args, ctx) => logWorkout(ctx, args),
     },
     {
       name: 'fitdjinn_adjust_macro_targets',
-      description: 'Adjust daily kcal or macro targets (tap confirmation required).',
-      parameters: { type: 'object', properties: { kcalTarget: { type: 'number' }, proteinTargetGrams: { type: 'number' } } },
+      description: 'Adjust daily kcal or macro targets (Passkey tap confirmation required).',
+      parameters: {
+        type: 'object',
+        properties: {
+          kcalTarget: { type: 'number' },
+          proteinTargetGrams: { type: 'number' },
+          carbsTargetGrams: { type: 'number' },
+          fatTargetGrams: { type: 'number' },
+        },
+      },
       approval: 'tap',
+      actionKind: 'fitdjinn-adjust-macro-targets',
       destructiveHint: true,
-      execute: async (args) => ({ staged: true, localOnly: true, action: 'fitdjinn-adjust-macro-targets', ...args }),
+      execute: async (args, ctx) => adjustMacroTargets(ctx, args),
     },
   ],
   writeAdapters: {
-    'fitdjinn-log-food': async (payload) => ({ ok: true, localOnly: true, action: 'fitdjinn-log-food', payload }),
-    'fitdjinn-log-weight': async (payload) => ({ ok: true, localOnly: true, action: 'fitdjinn-log-weight', payload }),
-    'fitdjinn-log-workout': async (payload) => ({ ok: true, localOnly: true, action: 'fitdjinn-log-workout', payload }),
-    'fitdjinn-adjust-macro-targets': async (payload) => ({ ok: true, localOnly: true, action: 'fitdjinn-adjust-macro-targets', payload }),
+    'fitdjinn-log-food': async (payload, ctx) => logFood(ctx, payload),
+    'fitdjinn-log-weight': async (payload, ctx) => logWeight(ctx, payload),
+    'fitdjinn-log-workout': async (payload, ctx) => logWorkout(ctx, payload),
+    'fitdjinn-adjust-macro-targets': async (payload, ctx) => adjustMacroTargets(ctx, payload),
   },
 };
 
