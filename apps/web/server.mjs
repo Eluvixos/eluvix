@@ -88,13 +88,15 @@ demuxServer.listen(port, hostname, () => {
   console.log(`[Eluvix Brain] TLS cert source: ${tlsCreds.source} (${tlsCreds.certPath})`);
 });
 
-// Phase 5 Realtime & Voice Multiplexer mounts on :3591 when enabled via attachVoiceMux().
-if (process.env.ELUVIX_ENABLE_REALTIME === '1') {
+// Phase 5/7 Realtime & Voice Multiplexer mounts on :3591 by default (set ELUVIX_ENABLE_REALTIME=0 to disable).
+if (process.env.ELUVIX_ENABLE_REALTIME !== '0') {
   try {
-    const { attachVoiceMuxServer } = await import('@eluvixos/eluvix-core');
+    const { attachVoiceMuxServer, createBrainVoiceMuxHandlers } = await import('@eluvixos/eluvix-core');
     if (typeof attachVoiceMuxServer === 'function') {
       const rtHttps = createHttpsServer({ key: tlsCreds.key, cert: tlsCreds.cert });
-      attachVoiceMuxServer({ server: rtHttps });
+      const handlers =
+        typeof createBrainVoiceMuxHandlers === 'function' ? createBrainVoiceMuxHandlers() : undefined;
+      attachVoiceMuxServer({ server: rtHttps, handlers });
       rtHttps.listen(realtimePort, hostname, () => {
         console.log(`[Eluvix Realtime] WatchTalk & push WSS listening on wss://${hostname}:${realtimePort}/v1/voice`);
       });
