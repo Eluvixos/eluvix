@@ -26,11 +26,44 @@ export interface RunTenantTurnInput {
   requestedScope?: string;
   manifestIdHeader?: string | null;
   voiceMode?: boolean;
+  /** Switchyard tier requested by the client; clamped on local-only scopes. */
+  requestedModel?: string;
+  /** Tenant-enabled scopes (authoritative for voice domain-grant synthesis). */
+  enabledScopes?: string[];
+  /** Credential channel; only `voice` device tokens get domain synthesis. */
+  channel?: string;
   routerBaseUrl?: string;
   routerApiKey?: string;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
   onEvent?: (ev: ExecutiveSseEvent) => void;
+}
+
+/**
+ * Effective credential scopes for a turn. Watch voice tokens carry the
+ * fixed `WATCHTALK_SECRETARY_KEY_SCOPES`, which deliberately omit
+ * `domain:health` / `domain:family`; without a grant, minting a health or
+ * family manifest for a voice turn fails closed. For a tenant-bound voice
+ * device token, synthesize the domain grant ONLY for a private scope the
+ * tenant has enabled (tenant enablement is the authorization source), so
+ * e.g. `jvl` (family not enabled) can never mint a family manifest from
+ * the watch, and non-voice credentials keep their exact granted scopes.
+ */
+export function effectiveTurnScopes(input: {
+  scopes: string[];
+  enabledScopes?: string[];
+  channel?: string;
+  requestedScope?: string;
+}): string[] {
+  const scopes = [...input.scopes];
+  if (input.channel !== 'voice') return scopes;
+  const scope = (input.requestedScope || '').trim().toLowerCase();
+  if (scope !== 'health' && scope !== 'family') return scopes;
+  const enabled = new Set((input.enabledScopes || []).map((s) => s.toLowerCase()));
+  if (!enabled.has(scope)) return scopes;
+  const grant = `domain:${scope}`;
+  if (!scopes.some((s) => s === '*' || s.toLowerCase() === grant)) scopes.push(grant);
+  return scopes;
 }
 
 export function resolveTurnManifest(input: {
@@ -282,10 +315,16 @@ export async function executeTenantChatTurn(
 ): Promise<{ result: ExecutiveTurnResult; manifest: ScopeManifest }> {
   const services = getTenantServices(input.tenantId);
   const requestedScope = (input.requestedScope || 'personal').trim().toLowerCase();
+  const effectiveScopes = effectiveTurnScopes({
+    scopes: input.scopes,
+    enabledScopes: input.enabledScopes,
+    channel: input.channel,
+    requestedScope,
+  });
   const manifest = resolveTurnManifest({
     services,
     principalId: input.principalId,
-    scopes: input.scopes,
+    scopes: effectiveScopes,
     via: input.via,
     requestedScope,
     assignedConnectors: input.assignedConnectors,
@@ -297,7 +336,7 @@ export async function executeTenantChatTurn(
     services,
     tenantId: input.tenantId,
     principalId: input.principalId,
-    scopes: input.scopes,
+    scopes: effectiveScopes,
     via: input.via,
     assignedConnectors: input.assignedConnectors,
     dailyCloudQuotaUsd: input.dailyCloudQuotaUsd,
@@ -316,6 +355,7 @@ export async function executeTenantChatTurn(
     approvalService: services.approvalService,
     db: services.storage.getDb(),
     voiceMode: input.voiceMode,
+    requestedModel: input.requestedModel,
     routerBaseUrl: input.routerBaseUrl,
     routerApiKey: input.routerApiKey ?? services.routerApiKey ?? undefined,
     fetchImpl: input.fetchImpl,

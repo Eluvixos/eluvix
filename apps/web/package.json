@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "next dev -p 3590",
     "build": "next build",
-    "start": "node server.mjs"
+    "start": "node server.mjs",
+    "test": "vitest run"
   },
   "dependencies": {
     "@eluvixos/client-sdk": "workspace:*",
@@ -26,6 +27,7 @@
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.0"
   }
 }

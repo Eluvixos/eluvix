@@ -41,6 +41,7 @@ export type StepTier = 'simple' | 'medium' | 'complex';
 
 export type ExecutiveSseEvent =
   | { type: 'manifest'; manifestId: string; scope: string; modelCeiling: ModelCeiling }
+  | { type: 'route'; upstream: string; model: string; tier: string; local: boolean; costUsd: number }
   | { type: 'stop_and_ask'; stopAndAsk: StopAndAsk }
   | { type: 'token'; text: string }
   | { type: 'tool_call'; round: number; name: string; args: Record<string, unknown> }
@@ -204,6 +205,12 @@ export interface ExecutiveTurnInput {
   hasLocalModel?: boolean;
   stepTier?: StepTier;
   voiceMode?: boolean;
+  /**
+   * Switchyard tier requested by the client (e.g. Wear OS tier picker).
+   * Allowlisted; a `local-only` effective ceiling always clamps to
+   * `eluvix/fast-local` regardless of the requested tier.
+   */
+  requestedModel?: string;
   maxRounds?: number;
   routerBaseUrl?: string;
   routerApiKey?: string;
@@ -300,6 +307,29 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
     function: { name: t.name, description: t.description, parameters: t.parameters },
   }));
 
+  const ALLOWED_REQUESTED_MODELS = new Set([
+    'auto',
+    'eluvix/fast-local',
+    'eluvix/code-specialist',
+    'eluvix/heavy-reasoning',
+    'eluvix/frontier-verified',
+  ]);
+  const cleanRequested =
+    input.requestedModel && ALLOWED_REQUESTED_MODELS.has(input.requestedModel.trim())
+      ? input.requestedModel.trim()
+      : undefined;
+  // Sovereign privacy clamp: health/family (and any private-packet) turns
+  // resolve to a `local-only` effective ceiling and MUST stay on the local
+  // model even when the watch requested a cloud tier.
+  const targetModel =
+    assembled.effectiveModelCeiling === 'local-only'
+      ? 'eluvix/fast-local'
+      : cleanRequested && cleanRequested !== 'auto'
+        ? cleanRequested
+        : input.voiceMode
+          ? 'eluvix/fast-local'
+          : 'auto';
+
   const toolCounts: Record<string, number> = {};
   let finalText = '';
   let rounds = 0;
@@ -320,7 +350,7 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
       headers,
       signal: input.signal,
       body: JSON.stringify({
-        model: input.voiceMode ? 'eluvix/fast-local' : 'auto',
+        model: targetModel,
         stream: true,
         messages,
         ...(openAiTools.length > 0 ? { tools: openAiTools } : {}),
@@ -331,6 +361,34 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
       finalText = `Router returned HTTP ${res.status} (ceiling=${assembled.effectiveModelCeiling}).`;
       emit({ type: 'token', text: finalText });
       break;
+    }
+
+    // Route telemetry for the WatchTalk route badge (`Local · $0.00` /
+    // `Cloud · <model>`), read from Router Switchyard response headers.
+    {
+      const hdrModel = res.headers.get('x-eluvix-model')?.trim() || targetModel;
+      const hdrUpstream =
+        res.headers.get('x-eluvix-upstream')?.trim() ||
+        (assembled.effectiveModelCeiling === 'local-only' || hdrModel.includes('local')
+          ? 'local-router'
+          : 'router-switchyard');
+      const hdrTier = res.headers.get('x-eluvix-tier')?.trim() || targetModel;
+      const hdrLocalRaw = res.headers.get('x-eluvix-local')?.trim().toLowerCase();
+      const isLocal =
+        assembled.effectiveModelCeiling === 'local-only' ||
+        hdrLocalRaw === 'true' ||
+        hdrLocalRaw === '1' ||
+        (hdrLocalRaw === undefined && (hdrModel.includes('local') || hdrUpstream.includes('local')));
+      const rawCost = Number(res.headers.get('x-eluvix-cost-usd') ?? '0');
+      const costUsd = isLocal || !Number.isFinite(rawCost) ? 0 : rawCost;
+      emit({
+        type: 'route',
+        upstream: hdrUpstream,
+        model: hdrModel,
+        tier: hdrTier,
+        local: isLocal,
+        costUsd,
+      });
     }
 
     let textContent = '';
