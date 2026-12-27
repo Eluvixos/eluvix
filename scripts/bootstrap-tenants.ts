@@ -1,0 +1,33 @@
+/**
+ * CLI: `pnpm eluvix-admin` / `node --experimental-strip-types scripts/bootstrap-tenants.ts`
+ *
+ * Idempotently seeds Day-1 tenants (`josh`, `mom`, `jvl`), creates per-tenant
+ * isolated encrypted SQLite vaults, mints per-tenant `elx_tenant_*` Router keys
+ * (printed once on creation), and registers `bridge:family-calendar`.
+ */
+import { bootstrapDayOneTenants } from '../packages/eluvix-core/dist/index.js';
+
+const result = bootstrapDayOneTenants();
+console.log(
+  JSON.stringify(
+    {
+      ok: true,
+      tenants: result.tenants.map((t) => ({
+        id: t.id,
+        rolePreset: t.rolePreset,
+        enabledScopes: t.enabledScopes,
+        assignedConnectors: t.assignedConnectors,
+        dailyCloudQuotaUsd: t.dailyCloudQuotaUsd,
+      })),
+      newlyMintedRouterKeys: result.mintedRouterKeys,
+      bridges: result.bridges.map((b) => ({
+        id: b.id,
+        source: b.source,
+        members: b.memberTenantIds,
+        modelCeiling: b.modelCeiling,
+      })),
+    },
+    null,
+    2
+  )
+);

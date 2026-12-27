@@ -38,6 +38,7 @@ import { getAppPaths } from '../paths.js';
 import { grantedDomainScopes } from '../personas.js';
 
 export type ScopeId =
+  | 'cluster'
   | 'health'
   | 'projects'
   | 'family'
@@ -188,6 +189,34 @@ const APPROVAL_TOOLS: TemplateTool[] = [
 ];
 
 export const SCOPE_TEMPLATES: Record<string, ScopeTemplate> = {
+  cluster: {
+    scope: 'cluster',
+    purpose: 'Cluster & SecOps: EluvixOS, Axonwall UKI, Vigilante SOC, K3s, OpenZFS, Coroot eBPF, and Router GPU telemetry.',
+    sources: [
+      { source: 'eluvixos-vigilante', access: 'read', domain: 'cluster', requiredDomain: 'cluster' },
+      { source: 'cluster-telemetry', access: 'read', domain: 'cluster', requiredDomain: 'cluster' },
+      { source: 'memory', access: 'read' },
+    ],
+    tools: [
+      { tool: 'report_get', maxCalls: 20, approval: 'none', requiredScope: 'report' },
+      { tool: 'briefing_get', maxCalls: 20, approval: 'none', requiredScope: 'report' },
+      ...READ_TOOLS,
+      { tool: 'delegate_list', maxCalls: 20, approval: 'none', requiredScope: 'delegate' },
+      { tool: 'delegate_create', maxCalls: 5, approval: 'voice', requiredScope: 'delegate' },
+      ...APPROVAL_TOOLS,
+    ],
+    destinations: [{ dest: 'chat' }, { dest: 'briefing-webhook' }],
+    modelCeiling: 'lan',
+    readPartitions: [
+      { partition: 'cluster' },
+      { partition: 'domain:cluster', requiredDomain: 'cluster' },
+    ],
+    writePartition: 'cluster',
+    semanticPromotion: 'tap',
+    retention: { episodicDays: 365, packetCacheMinutes: 5 },
+    approvalPolicy: { externalSend: 'tap', stateChange: 'voice-allowed-kinds', spendUsdAbove: 0 },
+    maxToolCalls: 120,
+  },
   health: {
     scope: 'health',
     purpose: 'Health: FitDjinn diet/exercise, weight, sleep, gym calendar blocks.',

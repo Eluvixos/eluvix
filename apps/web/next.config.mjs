@@ -1,5 +1,5 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  transpilePackages: ['@eluvixos/eluvix-core'],
+  serverExternalPackages: ['@eluvixos/eluvix-core', 'better-sqlite3', 'ws'],
 };
 export default nextConfig;

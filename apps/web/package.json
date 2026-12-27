@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "next dev -p 3590",
     "build": "next build",
-    "start": "next start -p 3590"
+    "start": "node server.mjs"
   },
   "dependencies": {
     "@eluvixos/eluvix-core": "workspace:*",

@@ -48,6 +48,7 @@ export interface CalendarConfig {
 }
 
 export const SECRETARY_SCOPE_IDS = [
+  'cluster',
   'personal',
   'projects',
   'health',
@@ -146,6 +147,10 @@ export const TAP_ONLY_ACTION_KINDS = [
   'finance-write',
   'close-delegation',
   'openproject-work-package',
+  'eluvixos-confirm-commit',
+  'eluvixos-revert-last-good',
+  'vigilante-quarantine-ip',
+  'email-send-external',
 ] as const;
 
 export const DEFAULT_SECRETARY_NODE_CONFIG: SecretaryNodeConfig = {
