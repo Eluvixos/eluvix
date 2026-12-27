@@ -55,6 +55,70 @@ importers:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@22.20.8)
 
+  packages/plugin-sdk:
+    dependencies:
+      '@eluvixos/eluvix-core':
+        specifier: workspace:*
+        version: link:../eluvix-core
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.8)
+
+  plugins/01-eluvixos-vigilante:
+    dependencies:
+      '@eluvixos/eluvix-core':
+        specifier: workspace:*
+        version: link:../../packages/eluvix-core
+      '@eluvixos/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
+  plugins/02-cluster-telemetry:
+    dependencies:
+      '@eluvixos/eluvix-core':
+        specifier: workspace:*
+        version: link:../../packages/eluvix-core
+      '@eluvixos/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
+  plugins/03-fitdjinn:
+    dependencies:
+      '@eluvixos/eluvix-core':
+        specifier: workspace:*
+        version: link:../../packages/eluvix-core
+      '@eluvixos/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
 packages:
 
   '@emnapi/runtime@1.11.3':
