@@ -3,22 +3,42 @@
  *
  * Authenticates `elx_brain_<tenant>_watch` device tokens (`channel: 'voice'`),
  * pipes VAD-segmented audio to Router Speaches STT (:8005 via :3588), runs
- * `executeExecutiveTurn({ voiceMode: true })` on `eluvix/fast-local`, and
+ * `executeExecutiveTurn({ voiceMode: true })` on `eluvix/fast-local` with
+ * DEK-encrypted episodic memory + tenant-assigned plugin sources/tools, and
  * sentence-streams Kokoro TTS (:8880 via :3588) back with instant barge-in
- * cancellation and live WatchComplicationPayload push frames.
+ * cancellation, `voice_approve` handling, and live WatchComplicationPayload push frames.
  */
+import path from 'node:path';
 import type { Server as HttpServer } from 'node:http';
 import type { Server as HttpsServer } from 'node:https';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { verifyDeviceToken } from '../auth/tokens.js';
-import { getTenantRouterApiKey } from '../auth/tenants.js';
-import { createApprovalService, createDbApprovalStore, NEVER_VOICE_KINDS } from '../approvals.js';
+import { getTenantDek, getTenantRouterApiKey } from '../auth/tenants.js';
+import {
+  ApprovalError,
+  createApprovalService,
+  createDbApprovalStore,
+  NEVER_VOICE_KINDS,
+  type ApprovalWriteAdapter,
+} from '../approvals.js';
+import { createCalendarService, createDbCalendarStore } from '../calendar.js';
+import { createDelegationService, createDbDelegationStore } from '../delegation.js';
 import { createDbManifestStore, mintScopeManifest } from '../secretary/manifest.js';
-import { executeExecutiveTurn, routerCaAwareFetch } from '../secretary/runtime.js';
+import {
+  executeExecutiveTurn,
+  routerCaAwareFetch,
+  type ExecutiveTurnTool,
+} from '../secretary/runtime.js';
+import type { AssemblerSource } from '../secretary/assembler.js';
 import { createSecretaryMemoryCore } from '../secretary/memory-core.js';
+import { buildSecretaryChatTools, executeSecretaryToolCall } from '../secretary-tools.js';
+import { WATCHTALK_SECRETARY_KEY_SCOPES } from '../secretary-types.js';
+import { getAppPaths } from '../paths.js';
 import { getTenantDb, type SqliteDb } from '../db.js';
 import { resolveRouterBaseUrl } from '../router-client.js';
-import { getDirectoryDb, getTenant } from '../storage/directory.js';
+import { getDirectoryDb, getPrincipal, getTenant } from '../storage/directory.js';
+import { SqliteTenantStorageAdapter } from '../storage/adapter.js';
+import { unwrapTenantSecret, type WrappedTenantSecret } from '../storage/envelope.js';
 
 export interface WatchComplicationFrame {
   type: 'complications';
@@ -28,11 +48,51 @@ export interface WatchComplicationFrame {
   updatedAt: string;
 }
 
+/**
+ * Minimal structural plugin contract matching `@eluvixos/plugin-sdk`
+ * `EluvixCapabilityPlugin` so `eluvix-core` stays decoupled from plugin packages.
+ */
+export interface VoiceMuxPluginContext {
+  tenantId: string;
+  principalId: string;
+  manifest?: any;
+  config: Record<string, unknown>;
+  db: SqliteDb;
+  tenantDataDir: string;
+  routerApiKey?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface VoiceMuxPluginToolLike {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  approval?: 'none' | 'voice' | 'tap';
+  actionKind?: string;
+  execute(args: Record<string, unknown>, ctx: VoiceMuxPluginContext): Promise<string | unknown>;
+}
+
+export interface VoiceMuxPluginLike {
+  id: string;
+  buildSources(ctx: VoiceMuxPluginContext, query: string): AssemblerSource[];
+  tools: VoiceMuxPluginToolLike[];
+  writeAdapters?: Record<
+    string,
+    (payload: Record<string, unknown>, ctx: VoiceMuxPluginContext) => Promise<unknown>
+  >;
+}
+
 export interface VoiceMuxHandlers {
   transcribe?: (audio: Buffer, tenantId: string, signal?: AbortSignal) => Promise<string>;
   respond?: (transcript: string, tenantId: string, signal: AbortSignal) => Promise<string>;
   synthesize?: (text: string, tenantId: string, signal: AbortSignal) => Promise<Buffer>;
   getComplications?: (tenantId: string) => Promise<WatchComplicationFrame>;
+  approveVoiceAction?: (input: {
+    tenantId: string;
+    principalId: string;
+    approvalId: string;
+    actionKind?: string;
+  }) => Promise<{ id: string; kind: string; status: string }>;
   directoryDb?: SqliteDb;
 }
 
@@ -42,23 +102,136 @@ export interface AttachedVoiceMux {
   close(): Promise<void>;
 }
 
+function isWrappedSecret(val: unknown): val is WrappedTenantSecret {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    (val as any).algorithm === 'aes-256-gcm' &&
+    typeof (val as any).ciphertextB64 === 'string' &&
+    typeof (val as any).ivB64 === 'string' &&
+    typeof (val as any).tagB64 === 'string'
+  );
+}
+
+function loadTenantPluginConfig(
+  db: SqliteDb,
+  cleanTenant: string,
+  pluginId: string
+): Record<string, unknown> {
+  try {
+    const row = db
+      .prepare(
+        `SELECT value_json FROM plugin_state WHERE plugin_id = ? AND tenant_id = ? AND state_key = 'config'`
+      )
+      .get(pluginId, cleanTenant) as { value_json?: string } | undefined;
+    if (!row?.value_json) return {};
+    const raw = JSON.parse(row.value_json) as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (isWrappedSecret(v)) {
+        try {
+          out[k] = unwrapTenantSecret(cleanTenant, v, `plugin-secret:${pluginId}`);
+        } catch {
+          // Skip unreadable secret.
+        }
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Production voice mux handlers backed by Router `:3588` Speaches STT,
  * `executeExecutiveTurn({ voiceMode: true })`, and Kokoro TTS with
- * strict `local-only` privacy ceiling and barge-in AbortSignal support.
+ * DEK-encrypted episodic memory, tenant-assigned plugin tools,
+ * strict `local-only` privacy ceiling, and barge-in AbortSignal support.
  */
 export function createBrainVoiceMuxHandlers(opts: {
   routerBaseUrl?: string;
   fetchImpl?: typeof fetch;
   directoryDb?: SqliteDb;
+  plugins?: VoiceMuxPluginLike[];
 } = {}): VoiceMuxHandlers {
   const baseUrl = resolveRouterBaseUrl(opts.routerBaseUrl);
   const fetchFn = opts.fetchImpl ?? routerCaAwareFetch;
+  const allPlugins = opts.plugins ?? [];
 
   const getApiKey = (tenantId: string) =>
     getTenantRouterApiKey(tenantId, { db: opts.directoryDb }) ??
     process.env.ELUVIX_ROUTER_API_KEY ??
     undefined;
+
+  const buildTenantVoiceRuntime = (tenantId: string, principalIdOverride?: string) => {
+    const cleanTenant = tenantId.trim().toLowerCase();
+    const db = getTenantDb(cleanTenant);
+    const dirDb = opts.directoryDb ?? getDirectoryDb();
+    const tenant = getTenant(cleanTenant, dirDb);
+    const principalId = principalIdOverride || `principal:${cleanTenant}`;
+    const dek = getTenantDek(cleanTenant, { db: dirDb });
+    const storage = new SqliteTenantStorageAdapter({ tenantId: cleanTenant, dek, db });
+    const memoryCore = createSecretaryMemoryCore({ db, storage });
+    const calendarService = createCalendarService({ store: createDbCalendarStore(db) });
+    const delegationService = createDelegationService({ store: createDbDelegationStore(db) });
+    const routerApiKey = getApiKey(cleanTenant);
+    const { dataDir } = getAppPaths('eluvix');
+    const tenantDataDir = path.join(dataDir, 'tenants', cleanTenant);
+
+    const assignedSet = new Set(tenant?.assignedConnectors ?? []);
+    const assignedPlugins = allPlugins.filter((p) => assignedSet.has(p.id));
+
+    const buildPluginCtx = (pluginId: string, manifest?: any): VoiceMuxPluginContext => ({
+      tenantId: cleanTenant,
+      principalId,
+      manifest,
+      config: loadTenantPluginConfig(db, cleanTenant, pluginId),
+      db,
+      tenantDataDir,
+      routerApiKey,
+      fetchImpl: opts.fetchImpl,
+    });
+
+    const writeAdapters: Record<string, ApprovalWriteAdapter> = {};
+    for (const plugin of assignedPlugins) {
+      if (!plugin.writeAdapters) continue;
+      for (const [actionKind, adapterFn] of Object.entries(plugin.writeAdapters)) {
+        writeAdapters[actionKind] = async (payload) => {
+          const out = await adapterFn(payload, buildPluginCtx(plugin.id));
+          return out && typeof out === 'object' && !Array.isArray(out)
+            ? (out as Record<string, unknown>)
+            : { ok: true, result: out };
+        };
+      }
+    }
+
+    const approvalService = createApprovalService({
+      store: createDbApprovalStore(db),
+      tenantId: cleanTenant,
+      db,
+      memoryCore,
+      writeAdapters,
+      calendarService,
+      delegationService,
+    });
+
+    return {
+      cleanTenant,
+      db,
+      dirDb,
+      tenant,
+      principalId,
+      memoryCore,
+      calendarService,
+      delegationService,
+      approvalService,
+      assignedPlugins,
+      buildPluginCtx,
+      routerApiKey,
+    };
+  };
 
   return {
     directoryDb: opts.directoryDb,
@@ -85,34 +258,142 @@ export function createBrainVoiceMuxHandlers(opts: {
     },
 
     async respond(transcript, tenantId, signal) {
-      const db = getTenantDb(tenantId);
-      const dirDb = opts.directoryDb ?? getDirectoryDb();
-      const tenant = getTenant(tenantId, dirDb);
-      const principalId = `principal:${tenantId.toLowerCase()}`;
-      const manifestStore = createDbManifestStore(db);
-      const approvalService = createApprovalService({
-        store: createDbApprovalStore(db),
-        tenantId,
-        db,
-      });
-      const memoryCore = createSecretaryMemoryCore({ db });
+      const rt = buildTenantVoiceRuntime(tenantId);
+      const manifestStore = createDbManifestStore(rt.db);
+      const principalScopes =
+        getPrincipal(rt.principalId, rt.dirDb)?.scopes ?? [...WATCHTALK_SECRETARY_KEY_SCOPES];
+      const pluginSources = rt.assignedPlugins.map((p) => p.id);
+      const pluginToolNames = rt.assignedPlugins.flatMap((p) => p.tools.map((t) => t.name));
+
+      const hasHealth =
+        rt.assignedPlugins.some((p) => p.id === 'fitdjinn') &&
+        (rt.tenant?.enabledScopes ?? []).includes('health');
+      const isHealthTurn =
+        hasHealth &&
+        /\b(log|ate|eat|food|meal|kcal|calorie|calories|protein|carb|carbs|fat|macro|macros|weight|weigh|workout|gym|sleep|fitdjinn|salmon|chicken|steak|ribeye|eggs?)\b/i.test(
+          transcript
+        );
+      const voiceScope = isHealthTurn ? 'health' : 'personal';
+
       const { manifest } = mintScopeManifest({
-        identity: { userId: principalId, scopes: ['chat', 'persona:secretary', 'report'], via: 'api-key' },
-        scope: 'personal',
+        identity: { userId: rt.principalId, scopes: principalScopes, via: 'api-key' },
+        scope: voiceScope,
+        requestedSources: ['memory', 'calendar', 'reminders', ...pluginSources],
+        requestedTools: [
+          'briefing_get',
+          'report_get',
+          'calendar_list',
+          'calendar_create',
+          'reminders_list',
+          'reminders_create',
+          'reminders_complete',
+          ...pluginToolNames,
+        ],
         modelCeiling: 'local-only',
         store: manifestStore,
       });
 
+      const sources: AssemblerSource[] = [
+        rt.memoryCore.asAssemblerSource({
+          ownerId: rt.principalId,
+          scopes: [voiceScope],
+          query: transcript,
+          limit: 12,
+        }),
+      ];
+      for (const plugin of rt.assignedPlugins) {
+        sources.push(...plugin.buildSources(rt.buildPluginCtx(plugin.id, manifest), transcript));
+      }
+
+      const coreOpenAiTools = buildSecretaryChatTools(principalScopes, manifest);
+      const tools: ExecutiveTurnTool[] = coreOpenAiTools.map((def) => ({
+        name: def.function.name,
+        description: def.function.description,
+        parameters: def.function.parameters,
+        execute: async (args) => {
+          const res = await executeSecretaryToolCall(def.function.name, args, {
+            userId: rt.principalId,
+            scopes: principalScopes,
+            manifest,
+            calendarService: rt.calendarService,
+            delegationService: rt.delegationService,
+            approvalService: rt.approvalService,
+            getReport: async () => {
+              const row = rt.db
+                .prepare(`SELECT COUNT(*) AS n FROM pending_approvals WHERE user_id = ? AND status = 'pending'`)
+                .get(rt.principalId) as { n?: number } | undefined;
+              const pendingApprovals = Number(row?.n ?? 0);
+              return {
+                tenantId: rt.cleanTenant,
+                pendingApprovals,
+                summary:
+                  pendingApprovals > 0
+                    ? `${pendingApprovals} pending approval(s) in queue.`
+                    : 'All clear.',
+              };
+            },
+            getBriefing: async () => {
+              const nowIso = new Date().toISOString();
+              const events = rt.calendarService.listEvents(rt.principalId, { from: nowIso }).slice(0, 5);
+              const row = rt.db
+                .prepare(`SELECT COUNT(*) AS n FROM pending_approvals WHERE user_id = ? AND status = 'pending'`)
+                .get(rt.principalId) as { n?: number } | undefined;
+              const pendingApprovals = Number(row?.n ?? 0);
+              return {
+                tenantId: rt.cleanTenant,
+                pendingApprovals,
+                upcomingEvents: events,
+                summary:
+                  pendingApprovals > 0
+                    ? `${pendingApprovals} pending approval(s); ${events.length} upcoming event(s).`
+                    : `${events.length} upcoming event(s). All clear.`,
+              };
+            },
+            rememberPreference: async (pref) => {
+              rt.memoryCore.proposeSemanticCandidate({
+                ownerId: pref.userId,
+                scope: manifest.scope,
+                subject: pref.subject,
+                predicate: pref.kind,
+                object: pref.detail,
+                confidence: 0.75,
+                source: 'manual-propose',
+              });
+              return { ok: true };
+            },
+          });
+          return res.output;
+        },
+      }));
+
+      for (const plugin of rt.assignedPlugins) {
+        for (const tool of plugin.tools) {
+          tools.push({
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.parameters,
+            approval: tool.approval,
+            actionKind: tool.actionKind,
+            execute: async (args) => {
+              const out = await tool.execute(args, rt.buildPluginCtx(plugin.id, manifest));
+              return typeof out === 'string' ? out : JSON.stringify(out);
+            },
+          });
+        }
+      }
+
       const result = await executeExecutiveTurn({
-        tenantId,
-        principalId,
+        tenantId: rt.cleanTenant,
+        principalId: rt.principalId,
         manifest,
         userMessage: transcript,
-        approvalService,
-        db,
+        sources,
+        tools,
+        approvalService: rt.approvalService,
+        db: rt.db,
         voiceMode: true,
         routerBaseUrl: baseUrl,
-        routerApiKey: getApiKey(tenantId),
+        routerApiKey: rt.routerApiKey,
         fetchImpl: fetchFn,
         signal,
       });
@@ -120,11 +401,11 @@ export function createBrainVoiceMuxHandlers(opts: {
       const queuedTapOnly = result.stagedApprovals.some((a) => NEVER_VOICE_KINDS.has(a.kind.toLowerCase()));
       const replyText = queuedTapOnly
         ? `${result.text} Queued on your phone for a Passkey tap.`
-        : result.text || `Understood (${tenant?.displayName || tenantId}).`;
+        : result.text || `Understood (${rt.tenant?.displayName || tenantId}).`;
 
       try {
-        memoryCore.captureTurn({
-          ownerId: principalId,
+        rt.memoryCore.captureTurn({
+          ownerId: rt.principalId,
           scope: manifest.scope,
           manifestId: manifest.id,
           source: 'watchtalk-voice',
@@ -160,24 +441,60 @@ export function createBrainVoiceMuxHandlers(opts: {
     },
 
     async getComplications(tenantId) {
-      const db = getTenantDb(tenantId);
-      const principalId = `principal:${tenantId.toLowerCase()}`;
+      const cleanTenant = tenantId.trim().toLowerCase();
+      const db = getTenantDb(cleanTenant);
+      const principalId = `principal:${cleanTenant}`;
+      const nowIso = new Date().toISOString();
       let pendingApprovals = 0;
       try {
         const row = db
-          .prepare(`SELECT COUNT(*) AS n FROM approval_requests WHERE user_id = ? AND status = 'pending'`)
+          .prepare(`SELECT COUNT(*) AS n FROM pending_approvals WHERE user_id = ? AND status = 'pending'`)
           .get(principalId) as { n?: number } | undefined;
         pendingApprovals = Number(row?.n ?? 0);
       } catch {
         pendingApprovals = 0;
       }
+
+      let nextCommitment =
+        pendingApprovals > 0 ? `${pendingApprovals} pending tap approval(s)` : 'All clear';
+      if (pendingApprovals === 0) {
+        try {
+          const ev = db
+            .prepare(
+              `SELECT title, starts_at FROM calendar_events WHERE user_id = ? AND starts_at >= ? ORDER BY starts_at ASC LIMIT 1`
+            )
+            .get(principalId, nowIso) as { title?: string; starts_at?: string } | undefined;
+          const rem = db
+            .prepare(
+              `SELECT title, due_at FROM reminders WHERE user_id = ? AND status = 'pending' ORDER BY due_at ASC LIMIT 1`
+            )
+            .get(principalId) as { title?: string; due_at?: string | null } | undefined;
+          if (ev?.title && ev.starts_at) {
+            nextCommitment = `${ev.title} (${ev.starts_at})`;
+          } else if (rem?.title) {
+            nextCommitment = rem.due_at ? `${rem.title} (${rem.due_at})` : rem.title;
+          }
+        } catch {
+          // Keep default 'All clear'.
+        }
+      }
+
       return {
         type: 'complications',
         clusterShield: pendingApprovals > 2 ? 'amber' : 'green',
-        nextCommitment: pendingApprovals > 0 ? `${pendingApprovals} pending tap approval(s)` : 'All clear',
+        nextCommitment,
         pendingApprovals,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       };
+    },
+
+    async approveVoiceAction(input) {
+      const rt = buildTenantVoiceRuntime(input.tenantId, input.principalId);
+      const decided = await rt.approvalService.decideApproval(input.principalId, input.approvalId, {
+        decision: 'approved',
+        channel: 'voice',
+      });
+      return { id: decided.id, kind: decided.kind, status: decided.status };
     },
   };
 }
@@ -191,6 +508,15 @@ export function attachVoiceMuxServer(opts: {
   const handlers = opts.handlers ?? {};
   const clientsByTenant = new Map<string, Set<WebSocket>>();
 
+  const pushComplications = (tenantId: string, payload: WatchComplicationFrame) => {
+    const set = clientsByTenant.get(tenantId.toLowerCase());
+    if (!set) return;
+    const raw = JSON.stringify(payload);
+    for (const socket of set) {
+      if (socket.readyState === socket.OPEN) socket.send(raw);
+    }
+  };
+
   wss.on('connection', (ws: WebSocket, req) => {
     const authHeader = String(req.headers.authorization || '').trim();
     const url = new URL(req.url || '/v1/voice', 'http://localhost');
@@ -202,6 +528,17 @@ export function attachVoiceMuxServer(opts: {
     if (!tokenRec) {
       ws.send(JSON.stringify({ type: 'error', code: 'unauthorized', message: 'Valid elx_brain_ device token required.' }));
       ws.close(1008, 'unauthorized');
+      return;
+    }
+    if (tokenRec.channel !== 'voice') {
+      ws.send(
+        JSON.stringify({
+          type: 'error',
+          code: 'voice_token_required',
+          message: 'A voice-channel elx_brain_ watch token is required.',
+        })
+      );
+      ws.close(1008, 'voice_token_required');
       return;
     }
 
@@ -242,6 +579,69 @@ export function attachVoiceMuxServer(opts: {
         }
         if (msg.type === 'text_turn' && typeof msg.text === 'string') {
           await runTurn(msg.text);
+          return;
+        }
+        if (msg.type === 'voice_approve') {
+          const approvalId = typeof msg.approvalId === 'string' ? msg.approvalId.trim() : '';
+          if (!approvalId) {
+            ws.send(
+              JSON.stringify({
+                type: 'voice_approval_result',
+                approvalId: '',
+                ok: false,
+                code: 'invalid_input',
+                message: 'approvalId is required for voice_approve.',
+              })
+            );
+            return;
+          }
+          if (!handlers.approveVoiceAction) {
+            ws.send(
+              JSON.stringify({
+                type: 'voice_approval_result',
+                approvalId,
+                ok: false,
+                code: 'unconfigured',
+                message: 'Voice approval handler is not configured.',
+              })
+            );
+            return;
+          }
+          try {
+            const decided = await handlers.approveVoiceAction({
+              tenantId: tokenRec.tenantId,
+              principalId: tokenRec.principalId,
+              approvalId,
+              actionKind: typeof msg.actionKind === 'string' ? msg.actionKind : undefined,
+            });
+            ws.send(
+              JSON.stringify({
+                type: 'voice_approval_result',
+                approvalId,
+                ok: true,
+                status: decided.status,
+                kind: decided.kind,
+              })
+            );
+            if (handlers.getComplications) {
+              try {
+                const updated = await handlers.getComplications(tokenRec.tenantId);
+                pushComplications(tokenRec.tenantId, updated);
+              } catch {
+                // Non-fatal push failure.
+              }
+            }
+          } catch (err) {
+            ws.send(
+              JSON.stringify({
+                type: 'voice_approval_result',
+                approvalId,
+                ok: false,
+                code: err instanceof ApprovalError ? err.code : (err as any)?.code || 'forbidden',
+                message: err instanceof Error ? err.message : 'voice_approve_failed',
+              })
+            );
+          }
           return;
         }
         return;
@@ -303,14 +703,7 @@ export function attachVoiceMuxServer(opts: {
 
   return {
     wss,
-    pushComplications(tenantId, payload) {
-      const set = clientsByTenant.get(tenantId.toLowerCase());
-      if (!set) return;
-      const raw = JSON.stringify(payload);
-      for (const ws of set) {
-        if (ws.readyState === ws.OPEN) ws.send(raw);
-      }
-    },
+    pushComplications,
     close: () =>
       new Promise<void>((resolve) => {
         wss.close(() => resolve());

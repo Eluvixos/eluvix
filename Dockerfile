@@ -39,6 +39,7 @@ ENV NODE_ENV=production \
     ELUVIX_BRAIN_PORT=3590 \
     ELUVIX_REALTIME_PORT=3591 \
     ELUVIX_ENABLE_REALTIME=1 \
+    ELUVIX_REQUIRE_WEBAUTHN=1 \
     XDG_DATA_HOME=/var/lib/eluvix-brain/data \
     XDG_CONFIG_HOME=/var/lib/eluvix-brain/config
 

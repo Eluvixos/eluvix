@@ -20,18 +20,22 @@ export async function GET(req: Request) {
     const auth = await requireBrainCaller(req);
     if (!auth.ok) return auth.response;
     const approvalId = url.searchParams.get('approvalId')?.trim();
+    if (!approvalId) {
+      return NextResponse.json(
+        { error: { code: 'approval_id_required', message: 'approvalId is required when purpose=approve.' } },
+        { status: 400 }
+      );
+    }
     let approvalPayload: Record<string, unknown> | undefined;
-    if (approvalId) {
-      try {
-        const svc = getTenantServices(auth.caller.tenantId);
-        const approval = svc.approvalService.getApproval(auth.caller.principalId, approvalId);
-        approvalPayload = approval.payload;
-      } catch {
-        return NextResponse.json(
-          { error: { code: 'not_found', message: `Approval ${approvalId} not found.` } },
-          { status: 404 }
-        );
-      }
+    try {
+      const svc = getTenantServices(auth.caller.tenantId);
+      const approval = svc.approvalService.getApproval(auth.caller.principalId, approvalId);
+      approvalPayload = approval.payload;
+    } catch {
+      return NextResponse.json(
+        { error: { code: 'not_found', message: `Approval ${approvalId} not found.` } },
+        { status: 404 }
+      );
     }
     const challenge = issueWebAuthnChallenge({
       tenantId: auth.caller.tenantId,
@@ -68,6 +72,7 @@ export async function POST(req: Request) {
     signatureB64: String(body?.signatureB64 || ''),
     expectedOrigin: typeof body?.expectedOrigin === 'string' ? body.expectedOrigin : undefined,
     expectedPayloadHash: typeof body?.expectedPayloadHash === 'string' ? body.expectedPayloadHash : undefined,
+    expectedPurpose: 'login',
     requireUserVerification: true,
   });
   if (!res.ok || !res.tenantId || !res.principalId) {

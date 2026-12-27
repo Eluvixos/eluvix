@@ -103,10 +103,9 @@ export class EluvixBrainClient {
     );
   }
 
-  async getPasskeyApproveChallenge(approvalId?: string) {
-    const qs = approvalId ? `&approvalId=${encodeURIComponent(approvalId)}` : '';
+  async getPasskeyApproveChallenge(approvalId: string) {
     return this.reqJson<{ challenge: string; expiresAt: string }>(
-      `/api/v1/auth/passkey/verify?purpose=approve${qs}`
+      `/api/v1/auth/passkey/verify?purpose=approve&approvalId=${encodeURIComponent(approvalId)}`
     );
   }
 
@@ -138,6 +137,19 @@ export class EluvixBrainClient {
 
   async getCalendar(shared = true) {
     return this.reqJson(`/api/v1/calendar?shared=${shared}`);
+  }
+
+  async createCalendarEvent(input: {
+    title: string;
+    startsAt: string;
+    endsAt?: string;
+    location?: string;
+    notes?: string;
+  }) {
+    return this.reqJson('/api/v1/calendar', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
   }
 
   async listApprovals(status = 'pending') {

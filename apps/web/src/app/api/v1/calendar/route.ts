@@ -53,17 +53,27 @@ export async function POST(req: Request) {
   const auth = await requireBrainCaller(req, { requiredScope: 'calendar', write: true });
   if (!auth.ok) return auth.response;
   const body = await req.json().catch(() => ({}));
-  if (!body?.title || !body?.startAt || !body?.endAt) {
+  const title = typeof body?.title === 'string' ? body.title.trim() : '';
+  const startsAt = String(body?.startsAt ?? body?.startAt ?? '').trim();
+  const endsAtRaw = body?.endsAt ?? body?.endAt;
+  const endsAt =
+    typeof endsAtRaw === 'string' && endsAtRaw.trim() ? endsAtRaw.trim() : undefined;
+  if (!title || !startsAt) {
     return NextResponse.json(
-      { error: { code: 'invalid_input', message: 'title, startAt, and endAt are required.' } },
+      {
+        error: {
+          code: 'invalid_input',
+          message: 'title and startsAt (or startAt) are required.',
+        },
+      },
       { status: 400 }
     );
   }
   const svc = getTenantServices(auth.caller.tenantId);
   const event = svc.calendarService.createEvent(auth.caller.principalId, {
-    title: String(body.title),
-    startsAt: String(body.startsAt ?? body.startAt),
-    endsAt: body.endsAt ?? body.endAt ? String(body.endsAt ?? body.endAt) : undefined,
+    title,
+    startsAt,
+    endsAt,
     notes: typeof body.notes === 'string' ? body.notes : typeof body.description === 'string' ? body.description : undefined,
     location: typeof body.location === 'string' ? body.location : undefined,
   });

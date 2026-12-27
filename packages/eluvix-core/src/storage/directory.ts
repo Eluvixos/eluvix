@@ -187,6 +187,17 @@ export function initDirectorySchema(db: SqliteDb): void {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_enrollment_tokens_tenant ON enrollment_tokens(tenant_id);
+
+    CREATE TABLE IF NOT EXISTS webauthn_challenges (
+      challenge TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      principal_id TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      expected_payload_hash TEXT,
+      expires_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires
+      ON webauthn_challenges(expires_at_ms ASC);
   `);
   // Migration guard for existing directory databases created before wrapped_router_key_json.
   try {

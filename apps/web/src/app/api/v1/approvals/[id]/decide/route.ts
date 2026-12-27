@@ -11,6 +11,11 @@ import { getTenantServices } from '@/lib/brain-services';
 
 export const dynamic = 'force-dynamic';
 
+function isBoundStrictlyToLoopback(): boolean {
+  const bind = (process.env.ELUVIX_BIND_HOST || '127.0.0.1').trim().toLowerCase();
+  return bind === '127.0.0.1' || bind === 'localhost' || bind === '::1';
+}
+
 function isLoopbackHost(req: Request): boolean {
   const host = (req.headers.get('host') || '').toLowerCase();
   if (host.startsWith('127.0.0.1') || host.startsWith('localhost') || host.startsWith('[::1]')) {
@@ -41,7 +46,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       auth.caller.principalId
     );
     const webAuthnForced =
-      registeredPasskeys.length > 0 || process.env.ELUVIX_REQUIRE_WEBAUTHN === '1';
+      registeredPasskeys.length > 0 ||
+      process.env.ELUVIX_REQUIRE_WEBAUTHN === '1' ||
+      process.env.NODE_ENV === 'production' ||
+      !isBoundStrictlyToLoopback();
 
     if (decision !== 'rejected' && requiresCryptographicTap) {
       if (auth.caller.channel === 'voice') {
@@ -59,12 +67,24 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       if (body?.webAuthnAssertion && typeof body.webAuthnAssertion === 'object') {
         const check = verifyWebAuthnAssertion({
           ...body.webAuthnAssertion,
+          expectedPurpose: 'approve',
+          expectedTenantId: auth.caller.tenantId,
+          expectedPrincipalId: auth.caller.principalId,
           expectedPayloadHash: existing.payloadHash,
           requireUserVerification: true,
         });
-        if (!check.ok) {
+        if (
+          !check.ok ||
+          check.tenantId !== auth.caller.tenantId.toLowerCase() ||
+          check.principalId !== auth.caller.principalId
+        ) {
           return NextResponse.json(
-            { error: { code: 'webauthn_failed', message: `WebAuthn proof rejected: ${check.reason}` } },
+            {
+              error: {
+                code: 'webauthn_failed',
+                message: `WebAuthn proof rejected: ${check.reason || 'principal_mismatch'}`,
+              },
+            },
             { status: 403 }
           );
         }
@@ -97,12 +117,24 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     } else if (body?.webAuthnAssertion && typeof body.webAuthnAssertion === 'object') {
       const check = verifyWebAuthnAssertion({
         ...body.webAuthnAssertion,
+        expectedPurpose: 'approve',
+        expectedTenantId: auth.caller.tenantId,
+        expectedPrincipalId: auth.caller.principalId,
         expectedPayloadHash: existing.payloadHash,
         requireUserVerification: true,
       });
-      if (!check.ok) {
+      if (
+        !check.ok ||
+        check.tenantId !== auth.caller.tenantId.toLowerCase() ||
+        check.principalId !== auth.caller.principalId
+      ) {
         return NextResponse.json(
-          { error: { code: 'webauthn_failed', message: `WebAuthn proof rejected: ${check.reason}` } },
+          {
+            error: {
+              code: 'webauthn_failed',
+              message: `WebAuthn proof rejected: ${check.reason || 'principal_mismatch'}`,
+            },
+          },
           { status: 403 }
         );
       }

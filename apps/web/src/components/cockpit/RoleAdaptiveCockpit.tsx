@@ -497,7 +497,8 @@ export function RoleAdaptiveCockpit() {
             <h2 style={{ fontSize: 18, marginTop: 0 }}>Shared Family Calendar</h2>
             {calendarEvents.length === 0 ? <p style={{ fontSize: 14, color: '#94a3b8' }}>No upcoming events.</p> : calendarEvents.map((e, i) => (
               <div key={i} style={{ fontSize: 14, marginBottom: 6 }}>
-                <strong>{e.title}</strong> — {e.startAt} {e.shared ? '(shared)' : ''}
+                <strong>{e.title}</strong> — {e.startsAt || e.startAt}
+                {(e.endsAt || e.endAt) ? ` – ${e.endsAt || e.endAt}` : ''} {e.shared ? '(shared)' : ''}
               </div>
             ))}
           </section>

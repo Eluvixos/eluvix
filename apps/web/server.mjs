@@ -88,15 +88,45 @@ demuxServer.listen(port, hostname, () => {
   console.log(`[Eluvix Brain] TLS cert source: ${tlsCreds.source} (${tlsCreds.certPath})`);
 });
 
-// Phase 5/7 Realtime & Voice Multiplexer mounts on :3591 by default (set ELUVIX_ENABLE_REALTIME=0 to disable).
+// Phase 5/7.1 Realtime & Voice Multiplexer mounts on :3591 by default (set ELUVIX_ENABLE_REALTIME=0 to disable).
 if (process.env.ELUVIX_ENABLE_REALTIME !== '0') {
   try {
-    const { attachVoiceMuxServer, createBrainVoiceMuxHandlers } = await import('@eluvixos/eluvix-core');
-    if (typeof attachVoiceMuxServer === 'function') {
+    const [
+      core,
+      { default: eluvixOsVigilantePlugin },
+      { default: clusterTelemetryPlugin },
+      { default: fitDjinnPlugin },
+      { default: openProjectPlugin },
+      { default: matrixPlugin },
+      { default: markdownVaultPlugin },
+      { default: emailInboxPlugin },
+    ] = await Promise.all([
+      import('@eluvixos/eluvix-core'),
+      import('@eluvixos/plugin-eluvixos-vigilante'),
+      import('@eluvixos/plugin-cluster-telemetry'),
+      import('@eluvixos/plugin-fitdjinn'),
+      import('@eluvixos/plugin-openproject'),
+      import('@eluvixos/plugin-matrix'),
+      import('@eluvixos/plugin-markdown-vault'),
+      import('@eluvixos/plugin-email-inbox'),
+    ]);
+    if (typeof core.attachVoiceMuxServer === 'function') {
       const rtHttps = createHttpsServer({ key: tlsCreds.key, cert: tlsCreds.cert });
       const handlers =
-        typeof createBrainVoiceMuxHandlers === 'function' ? createBrainVoiceMuxHandlers() : undefined;
-      attachVoiceMuxServer({ server: rtHttps, handlers });
+        typeof core.createBrainVoiceMuxHandlers === 'function'
+          ? core.createBrainVoiceMuxHandlers({
+              plugins: [
+                eluvixOsVigilantePlugin,
+                clusterTelemetryPlugin,
+                fitDjinnPlugin,
+                openProjectPlugin,
+                matrixPlugin,
+                markdownVaultPlugin,
+                emailInboxPlugin,
+              ],
+            })
+          : undefined;
+      core.attachVoiceMuxServer({ server: rtHttps, handlers });
       rtHttps.listen(realtimePort, hostname, () => {
         console.log(`[Eluvix Realtime] WatchTalk & push WSS listening on wss://${hostname}:${realtimePort}/v1/voice`);
       });

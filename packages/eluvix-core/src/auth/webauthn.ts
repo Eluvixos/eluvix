@@ -20,18 +20,57 @@ interface PendingChallenge {
   expiresAtMs: number;
 }
 
-const pendingChallenges = new Map<string, PendingChallenge>();
 const CHALLENGE_TTL_MS = 5 * 60_000;
 const MAX_PENDING_CHALLENGES = 4096;
 
-export function pruneExpiredChallenges(nowMs: number = Date.now()): void {
-  for (const [k, v] of pendingChallenges.entries()) {
-    if (v.expiresAtMs <= nowMs) pendingChallenges.delete(k);
-  }
-  while (pendingChallenges.size >= MAX_PENDING_CHALLENGES) {
-    const oldestKey = pendingChallenges.keys().next().value;
-    if (oldestKey === undefined) break;
-    pendingChallenges.delete(oldestKey);
+function consumeStoredChallenge(challenge: string, db: SqliteDb): PendingChallenge | null {
+  if (!challenge) return null;
+  const row = db
+    .prepare(
+      `SELECT challenge, tenant_id, principal_id, purpose, expected_payload_hash, expires_at_ms
+       FROM webauthn_challenges WHERE challenge = ?`
+    )
+    .get(challenge) as
+    | {
+        challenge: string;
+        tenant_id: string;
+        principal_id: string;
+        purpose: string;
+        expected_payload_hash: string | null;
+        expires_at_ms: number;
+      }
+    | undefined;
+  if (!row) return null;
+  const del = db.prepare('DELETE FROM webauthn_challenges WHERE challenge = ?').run(challenge) as {
+    changes?: number;
+  };
+  if (!del || Number(del.changes ?? 0) <= 0) return null;
+  return {
+    challenge: String(row.challenge),
+    tenantId: String(row.tenant_id),
+    principalId: String(row.principal_id),
+    purpose: row.purpose as PendingChallenge['purpose'],
+    expectedPayloadHash: row.expected_payload_hash ? String(row.expected_payload_hash) : undefined,
+    expiresAtMs: Number(row.expires_at_ms),
+  };
+}
+
+export function pruneExpiredChallenges(
+  nowMs: number = Date.now(),
+  db: SqliteDb = getDirectoryDb()
+): void {
+  db.prepare('DELETE FROM webauthn_challenges WHERE expires_at_ms <= ?').run(nowMs);
+  const countRow = db.prepare('SELECT COUNT(*) AS n FROM webauthn_challenges').get() as
+    | { n?: number }
+    | undefined;
+  const total = Number(countRow?.n ?? 0);
+  if (total > MAX_PENDING_CHALLENGES) {
+    const excess = total - MAX_PENDING_CHALLENGES;
+    db.prepare(
+      `DELETE FROM webauthn_challenges WHERE challenge IN (
+         SELECT challenge FROM webauthn_challenges ORDER BY expires_at_ms ASC LIMIT ?
+       )`
+    ).run(excess);
   }
 }
 
@@ -41,9 +80,11 @@ export function issueWebAuthnChallenge(input: {
   purpose: 'register' | 'login' | 'approve';
   approvalPayload?: Record<string, unknown>;
   nowMs?: number;
+  db?: SqliteDb;
 }): { challenge: string; expiresAt: string } {
   const nowMs = input.nowMs ?? Date.now();
-  pruneExpiredChallenges(nowMs);
+  const db = input.db ?? getDirectoryDb();
+  pruneExpiredChallenges(nowMs, db);
   const raw = crypto.randomBytes(32);
   const expectedPayloadHash = input.approvalPayload
     ? approvalPayloadHash(input.approvalPayload)
@@ -53,14 +94,18 @@ export function issueWebAuthnChallenge(input: {
     : raw.toString('base64url');
 
   const expiresAtMs = nowMs + CHALLENGE_TTL_MS;
-  pendingChallenges.set(challenge, {
+  db.prepare(
+    `INSERT INTO webauthn_challenges (
+       challenge, tenant_id, principal_id, purpose, expected_payload_hash, expires_at_ms
+     ) VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(
     challenge,
-    tenantId: input.tenantId.toLowerCase(),
-    principalId: input.principalId,
-    purpose: input.purpose,
-    expectedPayloadHash,
-    expiresAtMs,
-  });
+    input.tenantId.toLowerCase(),
+    input.principalId,
+    input.purpose,
+    expectedPayloadHash ?? null,
+    expiresAtMs
+  );
   return { challenge, expiresAt: new Date(expiresAtMs).toISOString() };
 }
 
@@ -147,7 +192,11 @@ export interface WebAuthnAssertionInput {
   authenticatorDataB64: string;
   signatureB64: string;
   expectedOrigin?: string;
+  expectedRpId?: string;
   expectedPayloadHash?: string;
+  expectedPurpose?: 'login' | 'approve';
+  expectedTenantId?: string;
+  expectedPrincipalId?: string;
   requireUserVerification?: boolean;
   nowMs?: number;
   db?: SqliteDb;
@@ -189,11 +238,11 @@ export function verifyAndRegisterWebAuthnCredential(
   input: VerifyAndRegisterCredentialInput
 ): VerifyAndRegisterCredentialResult {
   const nowMs = input.nowMs ?? Date.now();
-  pruneExpiredChallenges(nowMs);
+  const db = input.db ?? getDirectoryDb();
+  pruneExpiredChallenges(nowMs, db);
 
-  const pending = pendingChallenges.get(input.challenge);
+  const pending = consumeStoredChallenge(input.challenge, db);
   if (!pending) return { ok: false, reason: 'challenge_not_found' };
-  pendingChallenges.delete(input.challenge);
   if (pending.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' };
   if (pending.purpose !== 'register') return { ok: false, reason: 'invalid_challenge_purpose' };
   if (
@@ -300,17 +349,27 @@ export function verifyAndRegisterWebAuthnCredential(
 
 export function verifyWebAuthnAssertion(input: WebAuthnAssertionInput): WebAuthnAssertionResult {
   const nowMs = input.nowMs ?? Date.now();
-  pruneExpiredChallenges(nowMs);
-  const pending = pendingChallenges.get(input.challenge);
+  const db = input.db ?? getDirectoryDb();
+  pruneExpiredChallenges(nowMs, db);
+  const pending = consumeStoredChallenge(input.challenge, db);
   if (!pending) return { ok: false, reason: 'challenge_not_found' };
-  pendingChallenges.delete(input.challenge);
   if (pending.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' };
 
-  if (pending.expectedPayloadHash && input.expectedPayloadHash && pending.expectedPayloadHash !== input.expectedPayloadHash) {
-    return { ok: false, reason: 'payload_hash_mismatch' };
+  if (input.expectedPurpose && pending.purpose !== input.expectedPurpose) {
+    return { ok: false, reason: 'challenge_purpose_mismatch' };
+  }
+  if (input.expectedTenantId && pending.tenantId !== input.expectedTenantId.trim().toLowerCase()) {
+    return { ok: false, reason: 'tenant_mismatch' };
+  }
+  if (input.expectedPrincipalId && pending.principalId !== input.expectedPrincipalId) {
+    return { ok: false, reason: 'principal_mismatch' };
+  }
+  if (input.expectedPayloadHash) {
+    if (!pending.expectedPayloadHash || pending.expectedPayloadHash !== input.expectedPayloadHash) {
+      return { ok: false, reason: 'payload_hash_mismatch' };
+    }
   }
 
-  const db = input.db ?? getDirectoryDb();
   const row = db
     .prepare('SELECT * FROM webauthn_credentials WHERE credential_id = ?')
     .get(input.credentialId) as any;
@@ -336,14 +395,24 @@ export function verifyWebAuthnAssertion(input: WebAuthnAssertionInput): WebAuthn
   } catch {
     return { ok: false, reason: 'invalid_client_data_json' };
   }
+  if (clientData.type !== 'webauthn.get') {
+    return { ok: false, reason: 'invalid_client_data_type' };
+  }
   if (clientData.challenge !== input.challenge) {
     return { ok: false, reason: 'challenge_mismatch' };
   }
-  if (input.expectedOrigin && clientData.origin !== input.expectedOrigin) {
+  const expectedOrigin = input.expectedOrigin ?? process.env.ELUVIX_ORIGIN?.trim();
+  if (expectedOrigin && clientData.origin !== expectedOrigin) {
     return { ok: false, reason: 'origin_mismatch' };
   }
   if (authData.length < 37) {
     return { ok: false, reason: 'authenticator_data_too_short' };
+  }
+  if (input.expectedRpId) {
+    const expectedRpHash = crypto.createHash('sha256').update(input.expectedRpId, 'utf8').digest();
+    if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
+      return { ok: false, reason: 'rp_id_hash_mismatch' };
+    }
   }
 
   const flags = authData[32];
