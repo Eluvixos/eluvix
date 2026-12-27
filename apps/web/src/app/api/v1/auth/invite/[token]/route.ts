@@ -1,5 +1,9 @@
 import { NextResponse } from 'next/server';
-import { consumeInviteToken, issueWebAuthnChallenge } from '@eluvixos/eluvix-core';
+import {
+  consumeInviteToken,
+  issueWebAuthnChallenge,
+  mintEnrollmentToken,
+} from '@eluvixos/eluvix-core';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,9 +16,15 @@ export async function POST(_req: Request, ctx: { params: Promise<{ token: string
       { status: 404 }
     );
   }
+  const principalId = `principal:${consumed.tenantId}`;
+  const { rawToken: enrollmentToken } = mintEnrollmentToken({
+    tenantId: consumed.tenantId,
+    principalId,
+    ttlMinutes: 10,
+  });
   const challenge = issueWebAuthnChallenge({
     tenantId: consumed.tenantId,
-    principalId: `principal:${consumed.tenantId}`,
+    principalId,
     purpose: 'register',
   });
   return NextResponse.json({
@@ -22,6 +32,7 @@ export async function POST(_req: Request, ctx: { params: Promise<{ token: string
     tenantId: consumed.tenantId,
     displayName: consumed.displayName,
     rolePreset: consumed.rolePreset,
+    enrollmentToken,
     webAuthnChallenge: challenge,
   });
 }

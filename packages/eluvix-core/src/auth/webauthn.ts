@@ -22,6 +22,18 @@ interface PendingChallenge {
 
 const pendingChallenges = new Map<string, PendingChallenge>();
 const CHALLENGE_TTL_MS = 5 * 60_000;
+const MAX_PENDING_CHALLENGES = 4096;
+
+export function pruneExpiredChallenges(nowMs: number = Date.now()): void {
+  for (const [k, v] of pendingChallenges.entries()) {
+    if (v.expiresAtMs <= nowMs) pendingChallenges.delete(k);
+  }
+  while (pendingChallenges.size >= MAX_PENDING_CHALLENGES) {
+    const oldestKey = pendingChallenges.keys().next().value;
+    if (oldestKey === undefined) break;
+    pendingChallenges.delete(oldestKey);
+  }
+}
 
 export function issueWebAuthnChallenge(input: {
   tenantId: string;
@@ -31,6 +43,7 @@ export function issueWebAuthnChallenge(input: {
   nowMs?: number;
 }): { challenge: string; expiresAt: string } {
   const nowMs = input.nowMs ?? Date.now();
+  pruneExpiredChallenges(nowMs);
   const raw = crypto.randomBytes(32);
   const expectedPayloadHash = input.approvalPayload
     ? approvalPayloadHash(input.approvalPayload)
@@ -148,8 +161,146 @@ export interface WebAuthnAssertionResult {
   userVerified?: boolean;
 }
 
+export interface VerifyAndRegisterCredentialInput {
+  credentialId: string;
+  tenantId: string;
+  principalId: string;
+  challenge: string;
+  clientDataJsonB64: string;
+  authenticatorDataB64: string;
+  publicKeySpkiB64?: string;
+  algorithm?: string;
+  expectedOrigin?: string;
+  expectedRpId?: string;
+  requireUserVerification?: boolean;
+  transports?: string[];
+  label?: string;
+  nowMs?: number;
+  db?: SqliteDb;
+}
+
+export interface VerifyAndRegisterCredentialResult {
+  ok: boolean;
+  reason?: string;
+  credential?: WebAuthnCredentialRecord;
+}
+
+export function verifyAndRegisterWebAuthnCredential(
+  input: VerifyAndRegisterCredentialInput
+): VerifyAndRegisterCredentialResult {
+  const nowMs = input.nowMs ?? Date.now();
+  pruneExpiredChallenges(nowMs);
+
+  const pending = pendingChallenges.get(input.challenge);
+  if (!pending) return { ok: false, reason: 'challenge_not_found' };
+  pendingChallenges.delete(input.challenge);
+  if (pending.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' };
+  if (pending.purpose !== 'register') return { ok: false, reason: 'invalid_challenge_purpose' };
+  if (
+    pending.tenantId !== input.tenantId.toLowerCase() ||
+    pending.principalId !== input.principalId
+  ) {
+    return { ok: false, reason: 'challenge_owner_mismatch' };
+  }
+
+  let clientDataRaw: Buffer;
+  let authData: Buffer;
+  try {
+    clientDataRaw = Buffer.from(input.clientDataJsonB64, 'base64url');
+    authData = Buffer.from(input.authenticatorDataB64, 'base64url');
+  } catch {
+    return { ok: false, reason: 'malformed_encoding' };
+  }
+
+  let clientData: { type?: string; challenge?: string; origin?: string };
+  try {
+    clientData = JSON.parse(clientDataRaw.toString('utf8'));
+  } catch {
+    return { ok: false, reason: 'invalid_client_data_json' };
+  }
+  if (clientData.type !== 'webauthn.create') {
+    return { ok: false, reason: 'invalid_client_data_type' };
+  }
+  if (clientData.challenge !== input.challenge) {
+    return { ok: false, reason: 'challenge_mismatch' };
+  }
+  const expectedOrigin = input.expectedOrigin ?? process.env.ELUVIX_ORIGIN?.trim();
+  if (expectedOrigin && clientData.origin !== expectedOrigin) {
+    return { ok: false, reason: 'origin_mismatch' };
+  }
+
+  if (authData.length < 37) {
+    return { ok: false, reason: 'authenticator_data_too_short' };
+  }
+  if (input.expectedRpId) {
+    const expectedRpHash = crypto.createHash('sha256').update(input.expectedRpId, 'utf8').digest();
+    if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
+      return { ok: false, reason: 'rp_id_hash_mismatch' };
+    }
+  }
+  const flags = authData[32];
+  const userPresent = (flags & 0x01) !== 0;
+  const userVerified = (flags & 0x04) !== 0;
+  const attestedCredData = (flags & 0x40) !== 0;
+  if (!userPresent) return { ok: false, reason: 'user_not_present' };
+  if ((input.requireUserVerification ?? true) && !userVerified) {
+    return { ok: false, reason: 'user_verification_required' };
+  }
+
+  let keyObject: crypto.KeyObject | null = null;
+  let resolvedAlgorithm = (input.algorithm || '').toUpperCase();
+
+  if (input.publicKeySpkiB64) {
+    try {
+      const spkiBuf = Buffer.from(input.publicKeySpkiB64, 'base64url');
+      keyObject = crypto.createPublicKey({ key: spkiBuf, format: 'der', type: 'spki' });
+    } catch {
+      return { ok: false, reason: 'invalid_spki_public_key' };
+    }
+  } else if (attestedCredData) {
+    // At least 16 (AAGUID) + 2 (credIdLen) bytes after counter (offset 37).
+    if (authData.length < 55) {
+      return { ok: false, reason: 'attested_credential_data_truncated' };
+    }
+    const credIdLen = authData.readUInt16BE(53);
+    const coseOffset = 55 + credIdLen;
+    if (authData.length <= coseOffset) {
+      return { ok: false, reason: 'missing_cose_public_key' };
+    }
+    return { ok: false, reason: 'public_key_spki_required' };
+  } else {
+    return { ok: false, reason: 'missing_attested_credential_data' };
+  }
+
+  if (keyObject.asymmetricKeyType === 'ec') {
+    const curve = keyObject.asymmetricKeyDetails?.namedCurve;
+    if (curve !== 'prime256v1' && curve !== 'P-256') {
+      return { ok: false, reason: 'unsupported_ec_curve' };
+    }
+    resolvedAlgorithm = 'ES256';
+  } else if (keyObject.asymmetricKeyType === 'ed25519') {
+    resolvedAlgorithm = 'EdDSA';
+  } else {
+    return { ok: false, reason: 'unsupported_key_algorithm' };
+  }
+
+  const publicKeyPem = keyObject.export({ format: 'pem', type: 'spki' }).toString();
+  const credential = registerWebAuthnCredential({
+    credentialId: input.credentialId,
+    tenantId: input.tenantId,
+    principalId: input.principalId,
+    publicKeyPem,
+    algorithm: resolvedAlgorithm,
+    transports: input.transports,
+    label: input.label,
+    db: input.db,
+  });
+  return { ok: true, credential };
+}
+
 export function verifyWebAuthnAssertion(input: WebAuthnAssertionInput): WebAuthnAssertionResult {
   const nowMs = input.nowMs ?? Date.now();
+  pruneExpiredChallenges(nowMs);
   const pending = pendingChallenges.get(input.challenge);
   if (!pending) return { ok: false, reason: 'challenge_not_found' };
   pendingChallenges.delete(input.challenge);

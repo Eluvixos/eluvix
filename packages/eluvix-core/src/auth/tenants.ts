@@ -13,7 +13,12 @@ import {
   type TenantRecord,
   type TenantRolePreset,
 } from '../storage/directory.js';
-import { createWrappedTenantDek, unwrapTenantDek } from '../storage/envelope.js';
+import {
+  createWrappedTenantDek,
+  unwrapTenantDek,
+  unwrapTenantSecret,
+  wrapTenantSecret,
+} from '../storage/envelope.js';
 import { getTenantDb, type SqliteDb } from '../db.js';
 import { mintTenantRouterKey } from './tokens.js';
 
@@ -114,6 +119,24 @@ export function getTenantDek(
   });
 }
 
+export function getTenantRouterApiKey(
+  tenantId: string,
+  opts: { db?: SqliteDb; masterKey?: Buffer | string } = {}
+): string | null {
+  const tenant = getTenant(tenantId, opts.db);
+  if (tenant?.wrappedRouterKey) {
+    try {
+      return unwrapTenantSecret(tenant.id, tenant.wrappedRouterKey, 'router-api-key', {
+        masterKey: opts.masterKey,
+      });
+    } catch {
+      // Fall back to env if master key rotated or wrapped key unreadable.
+    }
+  }
+  const fallback = process.env.ELUVIX_ROUTER_API_KEY?.trim();
+  return fallback || null;
+}
+
 export function bootstrapDayOneTenants(opts: {
   directoryDb?: SqliteDb;
   masterKey?: Buffer | string;
@@ -136,9 +159,13 @@ export function bootstrapDayOneTenants(opts: {
     }
 
     let routerKeyHash = existing?.routerKeyHash ?? null;
-    if (!routerKeyHash) {
+    let wrappedRouterKey = existing?.wrappedRouterKey ?? null;
+    if (!routerKeyHash || !wrappedRouterKey) {
       const minted = mintTenantRouterKey(spec.id);
       routerKeyHash = minted.keyHash;
+      wrappedRouterKey = wrapTenantSecret(spec.id, minted.rawKey, 'router-api-key', {
+        masterKey: opts.masterKey,
+      });
       mintedRouterKeys[spec.id] = minted.rawKey;
     }
 
@@ -151,6 +178,7 @@ export function bootstrapDayOneTenants(opts: {
         assignedConnectors: spec.assignedConnectors,
         dailyCloudQuotaUsd: spec.dailyCloudQuotaUsd,
         routerKeyHash,
+        wrappedRouterKey,
         wrappedDek,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,

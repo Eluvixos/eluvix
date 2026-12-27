@@ -4,7 +4,7 @@
  * are returned only once at mint time.
  */
 import crypto from 'node:crypto';
-import { getDirectoryDb, type DeviceTokenRecord, type InviteTokenRecord, type TenantRolePreset } from '../storage/directory.js';
+import { getDirectoryDb, type DeviceTokenRecord, type EnrollmentTokenRecord, type InviteTokenRecord, type TenantRolePreset } from '../storage/directory.js';
 import type { SqliteDb } from '../db.js';
 import { WATCHTALK_SECRETARY_KEY_SCOPES } from '../secretary-types.js';
 import { approvalPayloadHash, type ApprovalChannel } from '../approvals.js';
@@ -188,6 +188,77 @@ export function consumeInviteToken(
     usedAt,
     createdAt: String(row.created_at),
   };
+}
+
+export function mintEnrollmentToken(
+  input: {
+    tenantId: string;
+    principalId: string;
+    ttlMinutes?: number;
+  },
+  db: SqliteDb = getDirectoryDb()
+): { rawToken: string; record: EnrollmentTokenRecord } {
+  const cleanTenant = input.tenantId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  const rawToken = `elx_enroll_${cleanTenant}_${crypto.randomBytes(24).toString('base64url')}`;
+  const tokenHash = hashToken(rawToken);
+  const now = Date.now();
+  const ttlMs = Math.max(1, Math.min(60, input.ttlMinutes ?? 10)) * 60_000;
+  const createdAt = new Date(now).toISOString();
+  const expiresAt = new Date(now + ttlMs).toISOString();
+
+  db.prepare(`
+    INSERT INTO enrollment_tokens (
+      token_hash, tenant_id, principal_id, expires_at, used_at, created_at
+    ) VALUES (?, ?, ?, ?, NULL, ?)
+  `).run(tokenHash, cleanTenant, input.principalId, expiresAt, createdAt);
+
+  return {
+    rawToken,
+    record: {
+      tokenHash,
+      tenantId: cleanTenant,
+      principalId: input.principalId,
+      expiresAt,
+      usedAt: null,
+      createdAt,
+    },
+  };
+}
+
+export function verifyEnrollmentToken(
+  rawToken: string,
+  db: SqliteDb = getDirectoryDb()
+): EnrollmentTokenRecord | null {
+  const token = String(rawToken || '').trim();
+  if (!token.startsWith('elx_enroll_')) return null;
+  const tokenHash = hashToken(token);
+  const row = db
+    .prepare('SELECT * FROM enrollment_tokens WHERE token_hash = ? AND used_at IS NULL')
+    .get(tokenHash) as any;
+  if (!row) return null;
+  if (Date.parse(String(row.expires_at)) <= Date.now()) return null;
+  return {
+    tokenHash: String(row.token_hash),
+    tenantId: String(row.tenant_id),
+    principalId: String(row.principal_id),
+    expiresAt: String(row.expires_at),
+    usedAt: null,
+    createdAt: String(row.created_at),
+  };
+}
+
+export function consumeEnrollmentToken(
+  rawToken: string,
+  db: SqliteDb = getDirectoryDb()
+): EnrollmentTokenRecord | null {
+  const rec = verifyEnrollmentToken(rawToken, db);
+  if (!rec) return null;
+  const usedAt = new Date().toISOString();
+  const res = db
+    .prepare('UPDATE enrollment_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL')
+    .run(usedAt, rec.tokenHash);
+  if (Number(res?.changes || 0) === 0) return null;
+  return { ...rec, usedAt };
 }
 
 /**

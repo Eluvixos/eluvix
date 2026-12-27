@@ -191,3 +191,56 @@ export function decryptScopedField(input: {
 export function resetVaultMasterKeyCacheForTests(): void {
   masterKeyCache.clear();
 }
+
+export interface WrappedTenantSecret {
+  version: 1;
+  algorithm: 'aes-256-gcm';
+  purpose: string;
+  ivB64: string;
+  tagB64: string;
+  ciphertextB64: string;
+  createdAt: string;
+}
+
+export function wrapTenantSecret(
+  tenantId: string,
+  secretPlaintext: string,
+  purpose: string,
+  opts: { masterKey?: Buffer | string } = {}
+): WrappedTenantSecret {
+  const cleanTenant = tenantId.trim().toLowerCase();
+  const cleanPurpose = purpose.trim();
+  const kek = deriveTenantKek(cleanTenant, opts.masterKey);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', kek, iv);
+  cipher.setAAD(Buffer.from(`tenant-secret:${cleanTenant}:${cleanPurpose}`, 'utf8'));
+  const ct = Buffer.concat([cipher.update(secretPlaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    version: 1,
+    algorithm: 'aes-256-gcm',
+    purpose: cleanPurpose,
+    ivB64: iv.toString('base64'),
+    tagB64: tag.toString('base64'),
+    ciphertextB64: ct.toString('base64'),
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export function unwrapTenantSecret(
+  tenantId: string,
+  wrapped: WrappedTenantSecret,
+  purpose: string,
+  opts: { masterKey?: Buffer | string } = {}
+): string {
+  const cleanTenant = tenantId.trim().toLowerCase();
+  const cleanPurpose = purpose.trim();
+  const kek = deriveTenantKek(cleanTenant, opts.masterKey);
+  const iv = Buffer.from(wrapped.ivB64, 'base64');
+  const tag = Buffer.from(wrapped.tagB64, 'base64');
+  const ct = Buffer.from(wrapped.ciphertextB64, 'base64');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', kek, iv);
+  decipher.setAAD(Buffer.from(`tenant-secret:${cleanTenant}:${cleanPurpose}`, 'utf8'));
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+}

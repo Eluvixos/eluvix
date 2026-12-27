@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import {
   ApprovalError,
   assertBodyChannelMatchesDerived,
+  listWebAuthnCredentials,
   NEVER_VOICE_KINDS,
   verifyWebAuthnAssertion,
 } from '@eluvixos/eluvix-core';
@@ -9,6 +10,19 @@ import { requireBrainCaller } from '@/lib/brain-auth';
 import { getTenantServices } from '@/lib/brain-services';
 
 export const dynamic = 'force-dynamic';
+
+function isLoopbackHost(req: Request): boolean {
+  const host = (req.headers.get('host') || '').toLowerCase();
+  if (host.startsWith('127.0.0.1') || host.startsWith('localhost') || host.startsWith('[::1]')) {
+    return true;
+  }
+  try {
+    const h = new URL(req.url).hostname.toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+  } catch {
+    return false;
+  }
+}
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const auth = await requireBrainCaller(req, { write: true });
@@ -20,9 +34,67 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   try {
     assertBodyChannelMatchesDerived(body?.channel, auth.caller.channel);
     const existing = svc.approvalService.getApproval(auth.caller.principalId, id);
+    const decision = body?.decision === 'rejected' ? 'rejected' : 'approved';
+    const requiresCryptographicTap = NEVER_VOICE_KINDS.has(existing.kind.toLowerCase());
+    const registeredPasskeys = listWebAuthnCredentials(
+      auth.caller.tenantId,
+      auth.caller.principalId
+    );
+    const webAuthnForced =
+      registeredPasskeys.length > 0 || process.env.ELUVIX_REQUIRE_WEBAUTHN === '1';
 
-    // Optional cryptographic WebAuthn uv=1 assertion check when supplied or required on remote tap.
-    if (body?.webAuthnAssertion && typeof body.webAuthnAssertion === 'object') {
+    if (decision !== 'rejected' && requiresCryptographicTap) {
+      if (auth.caller.channel === 'voice') {
+        return NextResponse.json(
+          {
+            error: {
+              code: 'forbidden',
+              message: `Voice may never approve '${existing.kind}'; a Passkey tap is required.`,
+            },
+          },
+          { status: 403 }
+        );
+      }
+
+      if (body?.webAuthnAssertion && typeof body.webAuthnAssertion === 'object') {
+        const check = verifyWebAuthnAssertion({
+          ...body.webAuthnAssertion,
+          expectedPayloadHash: existing.payloadHash,
+          requireUserVerification: true,
+        });
+        if (!check.ok) {
+          return NextResponse.json(
+            { error: { code: 'webauthn_failed', message: `WebAuthn proof rejected: ${check.reason}` } },
+            { status: 403 }
+          );
+        }
+      } else if (webAuthnForced) {
+        return NextResponse.json(
+          {
+            error: {
+              code: 'webauthn_required',
+              message: `Passkey tap assertion required for ${existing.kind}`,
+            },
+          },
+          { status: 403 }
+        );
+      } else if (
+        !(
+          (auth.caller.via === 'session' || auth.caller.via === 'admin') &&
+          isLoopbackHost(req)
+        )
+      ) {
+        return NextResponse.json(
+          {
+            error: {
+              code: 'webauthn_required',
+              message: `Passkey tap assertion required for ${existing.kind}`,
+            },
+          },
+          { status: 403 }
+        );
+      }
+    } else if (body?.webAuthnAssertion && typeof body.webAuthnAssertion === 'object') {
       const check = verifyWebAuthnAssertion({
         ...body.webAuthnAssertion,
         expectedPayloadHash: existing.payloadHash,
@@ -34,17 +106,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           { status: 403 }
         );
       }
-    } else if (
-      auth.caller.channel === 'voice' &&
-      NEVER_VOICE_KINDS.has(existing.kind.toLowerCase())
-    ) {
-      return NextResponse.json(
-        { error: { code: 'forbidden', message: `Voice may never approve '${existing.kind}'; a Passkey tap is required.` } },
-        { status: 403 }
-      );
     }
 
-    const decision = body?.decision === 'rejected' ? 'rejected' : 'approved';
     const updated = await svc.approvalService.decideApproval(auth.caller.principalId, id, {
       decision,
       channel: auth.caller.channel,

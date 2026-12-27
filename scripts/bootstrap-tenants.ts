@@ -5,7 +5,15 @@
  * isolated encrypted SQLite vaults, mints per-tenant `elx_tenant_*` Router keys
  * (printed once on creation), and registers `bridge:family-calendar`.
  */
-import { bootstrapDayOneTenants } from '../packages/eluvix-core/dist/index.js';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const distEntry = path.resolve(__dirname, '../packages/eluvix-core/dist/index.js');
+const srcEntry = path.resolve(__dirname, '../packages/eluvix-core/src/index.ts');
+const mod = await import(existsSync(distEntry) ? distEntry : srcEntry);
+const { bootstrapDayOneTenants } = mod as typeof import('../packages/eluvix-core/src/index.js');
 
 const result = bootstrapDayOneTenants();
 console.log(

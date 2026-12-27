@@ -6,12 +6,20 @@ import {
 
 export async function requireBrainCaller(
   req: Request,
-  opts: { requiredScope?: string; write?: boolean; adminOnly?: boolean } = {}
+  opts: {
+    requiredScope?: string;
+    write?: boolean;
+    adminOnly?: boolean;
+    allowEnrollmentToken?: boolean;
+  } = {}
 ): Promise<
   | { ok: true; caller: BrainCallerIdentity }
   | { ok: false; response: NextResponse }
 > {
-  const identity = resolveBrainCaller(req, { requiredScope: opts.requiredScope });
+  const identity = resolveBrainCaller(req, {
+    requiredScope: opts.requiredScope,
+    allowEnrollmentToken: opts.allowEnrollmentToken,
+  });
   if (!identity.ok) {
     const status = identity.reason === 'insufficient-scope' ? 403 : 401;
     return {

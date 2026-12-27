@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import { getAppPaths } from '../paths.js';
 import { openSqliteFile, type SqliteDb } from '../db.js';
 import { canonicalJsonStringify } from '../audit.js';
-import type { WrappedTenantDek } from './envelope.js';
+import type { WrappedTenantDek, WrappedTenantSecret } from './envelope.js';
 
 export type TenantRolePreset = 'operator-admin' | 'personal-family' | 'power-member';
 
@@ -22,6 +22,7 @@ export interface TenantRecord {
   assignedConnectors: string[];
   dailyCloudQuotaUsd: number;
   routerKeyHash: string | null;
+  wrappedRouterKey?: WrappedTenantSecret | null;
   wrappedDek: WrappedTenantDek | null;
   createdAt: string;
   updatedAt: string;
@@ -76,6 +77,15 @@ export interface WebAuthnCredentialRecord {
   lastUsedAt: string | null;
 }
 
+export interface EnrollmentTokenRecord {
+  tokenHash: string;
+  tenantId: string;
+  principalId: string;
+  expiresAt: string;
+  usedAt: string | null;
+  createdAt: string;
+}
+
 export interface SharedScopeBridgeRecord {
   id: string;
   source: string;
@@ -99,6 +109,7 @@ export function initDirectorySchema(db: SqliteDb): void {
       assigned_connectors_json TEXT NOT NULL,
       daily_cloud_quota_usd REAL NOT NULL DEFAULT 1.5,
       router_key_hash TEXT,
+      wrapped_router_key_json TEXT,
       wrapped_dek_json TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -167,21 +178,25 @@ export function initDirectorySchema(db: SqliteDb): void {
       created_at TEXT NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS standing_mandates (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS enrollment_tokens (
+      token_hash TEXT PRIMARY KEY,
       tenant_id TEXT NOT NULL,
-      scope TEXT NOT NULL,
-      action_kind TEXT NOT NULL,
-      target_pattern TEXT NOT NULL,
-      max_daily_count INTEGER NOT NULL DEFAULT 50,
-      description TEXT NOT NULL,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      granted_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      expires_at TEXT
+      principal_id TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_dir_standing_mandates_tenant ON standing_mandates(tenant_id, scope);
+    CREATE INDEX IF NOT EXISTS idx_enrollment_tokens_tenant ON enrollment_tokens(tenant_id);
   `);
+  // Migration guard for existing directory databases created before wrapped_router_key_json.
+  try {
+    const cols = db.prepare(`PRAGMA table_info(tenants)`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'wrapped_router_key_json')) {
+      db.exec(`ALTER TABLE tenants ADD COLUMN wrapped_router_key_json TEXT`);
+    }
+  } catch {
+    // Non-fatal if table was just created with column.
+  }
 }
 
 export function getDirectoryDb(): SqliteDb {
@@ -221,6 +236,9 @@ export function rowToTenant(row: any): TenantRecord {
     assignedConnectors: JSON.parse(String(row.assigned_connectors_json || '[]')),
     dailyCloudQuotaUsd: Number(row.daily_cloud_quota_usd ?? 1.5),
     routerKeyHash: row.router_key_hash ? String(row.router_key_hash) : null,
+    wrappedRouterKey: row.wrapped_router_key_json
+      ? (JSON.parse(String(row.wrapped_router_key_json)) as WrappedTenantSecret)
+      : null,
     wrappedDek: row.wrapped_dek_json ? (JSON.parse(String(row.wrapped_dek_json)) as WrappedTenantDek) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
@@ -231,8 +249,8 @@ export function upsertTenant(record: TenantRecord, db: SqliteDb = getDirectoryDb
   db.prepare(`
     INSERT INTO tenants (
       id, display_name, role_preset, enabled_scopes_json, assigned_connectors_json,
-      daily_cloud_quota_usd, router_key_hash, wrapped_dek_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      daily_cloud_quota_usd, router_key_hash, wrapped_router_key_json, wrapped_dek_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       display_name = excluded.display_name,
       role_preset = excluded.role_preset,
@@ -240,6 +258,7 @@ export function upsertTenant(record: TenantRecord, db: SqliteDb = getDirectoryDb
       assigned_connectors_json = excluded.assigned_connectors_json,
       daily_cloud_quota_usd = excluded.daily_cloud_quota_usd,
       router_key_hash = COALESCE(excluded.router_key_hash, tenants.router_key_hash),
+      wrapped_router_key_json = COALESCE(excluded.wrapped_router_key_json, tenants.wrapped_router_key_json),
       wrapped_dek_json = COALESCE(excluded.wrapped_dek_json, tenants.wrapped_dek_json),
       updated_at = excluded.updated_at
   `).run(
@@ -250,6 +269,7 @@ export function upsertTenant(record: TenantRecord, db: SqliteDb = getDirectoryDb
     JSON.stringify(record.assignedConnectors),
     record.dailyCloudQuotaUsd,
     record.routerKeyHash,
+    record.wrappedRouterKey ? JSON.stringify(record.wrappedRouterKey) : null,
     record.wrappedDek ? JSON.stringify(record.wrappedDek) : null,
     record.createdAt,
     record.updatedAt
