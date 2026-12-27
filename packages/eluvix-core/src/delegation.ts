@@ -511,44 +511,72 @@ export async function createMulticaDelegationClient(
     typeof mc.timeoutMs === 'number' && Number.isFinite(mc.timeoutMs) && mc.timeoutMs > 0
       ? Math.min(Math.max(Math.floor(mc.timeoutMs), 1_000), 300_000)
       : DEFAULT_TIMEOUT_MS;
-  const serverUrl = (mc.serverUrl ?? mc.baseUrl ?? '').trim() || undefined;
+  const serverUrl = (mc.serverUrl ?? mc.baseUrl ?? 'http://127.0.0.1:8080').trim().replace(/\/+$/, '');
   const agentId = agentForPersona(config, persona);
 
-  throw new DelegationError(
-    'unconfigured',
-    'Direct Multica CLI harness is hosted in Eluvixos/router; inject a MulticaRunner backend or proxy /api/v1/delegate through ELUVIX_ROUTER_URL.'
-  );
-  const harness: any = {};
-  const upstream: any = {};
-  let runner: any;
-  try {
-    const resolved = await harness.resolveMulticaConfig(upstream);
-    const pat = await harness.resolveMulticaPat(upstream);
-    runner = await harness.createMulticaRunner(upstream, resolved, pat, 0);
-  } catch (err) {
-    throw new DelegationError(
-      'unconfigured',
-      `Multica delegation client could not be configured: ${sanitizeError(err)}`
-    );
-  }
   return {
     async createIssue(input) {
-      const issue = await harness.multicaCreateIssue(
-        runner,
-        { title: input.title, description: input.description, project: input.project ?? mc.project },
-        timeoutMs
-      );
-      return { key: issue.key, status: issue.status };
+      const res = await fetch(`${serverUrl}/api/v1/issues`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-eluvix-hops': '1',
+        },
+        body: JSON.stringify({
+          title: input.title,
+          description: input.description,
+          project: input.project ?? mc.project,
+          prAutoComplete: false,
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        throw new DelegationError('multica_unreachable', `Multica createIssue failed (HTTP ${res.status})`);
+      }
+      const json = (await res.json()) as any;
+      return { key: String(json.key || json.id || ''), status: json.status };
     },
-    assignIssue: (issueKey, agent) =>
-      harness.multicaAssignIssue(runner, issueKey, agent, timeoutMs),
+    async assignIssue(issueKey, agent) {
+      const res = await fetch(`${serverUrl}/api/v1/issues/${encodeURIComponent(issueKey)}/assign`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-eluvix-hops': '1',
+        },
+        body: JSON.stringify({ agentId: agent || agentId }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        throw new DelegationError('multica_unreachable', `Multica assignIssue failed (HTTP ${res.status})`, issueKey);
+      }
+      return res.json().catch(() => ({}));
+    },
     async getIssue(issueKey) {
-      const issue = await harness.multicaGetIssue(runner, issueKey, timeoutMs);
-      return { key: issue.key, title: issue.title, status: issue.status };
+      const res = await fetch(`${serverUrl}/api/v1/issues/${encodeURIComponent(issueKey)}`, {
+        headers: { Authorization: `Bearer ${token}`, 'x-eluvix-hops': '1' },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        throw new DelegationError('multica_unreachable', `Multica getIssue failed (HTTP ${res.status})`, issueKey);
+      }
+      const json = (await res.json()) as any;
+      return { key: String(json.key || issueKey), title: json.title, status: json.status };
     },
     async listRuns(issueKey) {
-      const runs = await harness.multicaListRuns(runner, issueKey, timeoutMs);
-      return runs.map((r) => ({ id: r.id, status: r.status, ...(r.createdAt ? { createdAt: r.createdAt } : {}) }));
+      const res = await fetch(`${serverUrl}/api/v1/issues/${encodeURIComponent(issueKey)}/runs`, {
+        headers: { Authorization: `Bearer ${token}`, 'x-eluvix-hops': '1' },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) return [];
+      const json = (await res.json()) as any;
+      const runs = Array.isArray(json) ? json : Array.isArray(json?.runs) ? json.runs : [];
+      return runs.map((r: any) => ({
+        id: String(r.id),
+        status: String(r.status),
+        ...(r.createdAt ? { createdAt: String(r.createdAt) } : {}),
+      }));
     },
   };
 }
