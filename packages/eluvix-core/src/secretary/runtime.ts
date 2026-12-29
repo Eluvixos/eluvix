@@ -343,6 +343,9 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
       modelCeiling: assembled.effectiveModelCeiling,
       hops: 0,
     });
+    // The ScopeManifest is enforced locally in eluvix-brain; the separate
+    // Router pod has its own SQLite DB and would 403 looking up this id.
+    delete headers['x-eluvix-manifest'];
     headers['X-Eluvix-Step-Tier'] = stepTier;
 
     const res = await fetchFn(`${routerBase}/api/v1/chat/completions`, {

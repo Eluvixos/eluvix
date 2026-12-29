@@ -64,7 +64,13 @@ export async function POST(req: Request) {
       tenantId,
       keyRef: `local-hkdf:${tenantId}`,
     }).wrapped;
-    const mintedRouter = mintTenantRouterKey(tenantId);
+    const sharedRouterKey = process.env.ELUVIX_ROUTER_API_KEY?.trim();
+    const mintedRouter = sharedRouterKey
+      ? {
+          rawKey: sharedRouterKey,
+          keyHash: crypto.createHash('sha256').update(sharedRouterKey).digest('hex'),
+        }
+      : mintTenantRouterKey(tenantId);
     const wrappedRouterKey = wrapTenantSecret(tenantId, mintedRouter.rawKey, 'router-api-key');
 
     const rolePreset = isAdmin ? 'operator-admin' : 'power-member';

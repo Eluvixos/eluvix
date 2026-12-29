@@ -132,6 +132,20 @@ export class EluvixBrainClient {
     });
   }
 
+  async issueMobileCompanionToken(deviceLabel = 'Eluvix Android Phone') {
+    return this.reqJson<{
+      ok: boolean;
+      token: string;
+      deviceId: string;
+      tenantId: string;
+      displayName: string;
+      watchGatewayUrl: string;
+    }>('/api/v1/auth/mobile-token', {
+      method: 'POST',
+      body: JSON.stringify({ deviceLabel }),
+    });
+  }
+
   async getWatchComplications() {
     return this.reqJson<WatchComplicationPayload>('/api/v1/watch/complications');
   }

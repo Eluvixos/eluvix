@@ -34,7 +34,9 @@ import {
   verifyWebAuthnAssertion,
 } from '@eluvixos/eluvix-core';
 import { POST as issuePair } from '@/app/api/v1/auth/pair/issue/route';
+import { POST as issueMobileToken } from '@/app/api/v1/auth/mobile-token/route';
 import { POST as redeemPair } from '@/app/api/v1/auth/pair/redeem/route';
+import { GET as getMe } from '@/app/api/v1/me/route';
 import { GET as watchSession } from '@/app/api/v1/watch/session/route';
 import { GET as watchComplications } from '@/app/api/v1/watch/complications/route';
 import { POST as chat } from '@/app/api/v1/chat/route';
@@ -587,5 +589,48 @@ describe('Phase 8 WatchTalk Brain Integration Suite', () => {
     const right = verifyWebAuthnAssertion(assertion('brain.example.com'));
     expect(right.ok).toBe(true);
     expect(right.tenantId).toBe('josh');
+  });
+
+  it('7. mints tap-channel mobile companion tokens and rejects unauthenticated or voice callers', async () => {
+    const unauth = await issueMobileToken(
+      jsonReq('https://127.0.0.1:3590/api/v1/auth/mobile-token', {
+        body: { deviceLabel: 'Pixel 7a' },
+      })
+    );
+    expect(unauth.status).toBe(401);
+
+    const voiceRes = await issueMobileToken(
+      jsonReq('https://127.0.0.1:3590/api/v1/auth/mobile-token', {
+        token: watchToken('josh'),
+        body: { deviceLabel: 'Pixel 7a' },
+      })
+    );
+    expect(voiceRes.status).toBe(403);
+
+    process.env.ELUVIX_WATCHTALK_TUNNEL_URL = 'wss://watch.eluvix.com/ws';
+    const okRes = await issueMobileToken(
+      jsonReq('https://127.0.0.1:3590/api/v1/auth/mobile-token', {
+        token: tapToken('josh'),
+        body: { deviceLabel: 'Pixel 7a' },
+      })
+    );
+    expect(okRes.status).toBe(201);
+    const body = (await okRes.json()) as any;
+    expect(body.ok).toBe(true);
+    expect(body.tenantId).toBe('josh');
+    expect(body.deviceId).toMatch(/^phone-[0-9a-f]{8}$/);
+    expect(body.token).toMatch(/^elx_brain_josh_phone-[0-9a-f]{8}_/);
+    expect(body.watchGatewayUrl).toBe('wss://watch.eluvix.com/ws');
+
+    // Minted mobile token authenticates GET /api/v1/me and POST /api/v1/auth/pair/issue.
+    const meRes = await getMe(jsonReq('https://127.0.0.1:3590/api/v1/me', { token: body.token }));
+    expect(meRes.status).toBe(200);
+    const pairRes = await issuePair(
+      jsonReq('https://127.0.0.1:3590/api/v1/auth/pair/issue', {
+        token: body.token,
+        body: { deviceLabel: 'Pixel Watch 2' },
+      })
+    );
+    expect(pairRes.status).toBe(200);
   });
 });

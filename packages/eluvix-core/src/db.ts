@@ -305,7 +305,12 @@ export function openSqliteFile(dbPath: string, initFn: (db: SqliteDb) => void = 
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
   try {
-    const sqliteModule = require('node:sqlite');
+    const getBuiltin = (process as unknown as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule;
+    const runtimeRequire: NodeRequire | undefined =
+      typeof eval === 'function' ? (eval('require') as NodeRequire) : undefined;
+    const sqliteModule = (getBuiltin?.('node:sqlite') ?? runtimeRequire?.('node:sqlite')) as
+      | { DatabaseSync?: new (file: string) => SqliteDb }
+      | undefined;
     if (sqliteModule && sqliteModule.DatabaseSync) {
       const db: SqliteDb = new sqliteModule.DatabaseSync(dbPath);
       db.exec('PRAGMA journal_mode = WAL;');
@@ -319,7 +324,8 @@ export function openSqliteFile(dbPath: string, initFn: (db: SqliteDb) => void = 
   }
   // Optional runtime fallback for Node builds without node:sqlite.
   const fallbackPkg = ['better', 'sqlite3'].join('-');
-  const BetterSqlite = require(fallbackPkg);
+  const runtimeRequire = eval('require') as NodeRequire;
+  const BetterSqlite = runtimeRequire(fallbackPkg);
   const db: SqliteDb = new BetterSqlite(dbPath);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA busy_timeout = 5000;');
