@@ -26,9 +26,21 @@ export interface FitDjinnSnapshot {
   carbsGrams: number;
   fatGrams: number;
   weightLbs?: number;
+  activeScaleGrams?: number;
   hydrationOz?: number;
   sleepScore?: number;
   sourceMode: 'http-daemon' | 'sqlite-ledger';
+}
+
+export interface FitDjinnScaleReading {
+  grams: number;
+  displayValue?: string;
+  unit?: string;
+  settled: boolean;
+  vendor?: string;
+  deviceName?: string;
+  batteryPct?: number;
+  capturedAt?: string;
 }
 
 const FITDJINN_SCHEMA_SQL = `
@@ -152,6 +164,7 @@ async function loadSnapshot(ctx: TenantConnectorContext): Promise<FitDjinnSnapsh
       carbsGrams: Number(json.carbsGrams ?? 0),
       fatGrams: Number(json.fatGrams ?? 0),
       weightLbs: json.weightLbs,
+      activeScaleGrams: json.activeScaleGrams != null ? Number(json.activeScaleGrams) : undefined,
       hydrationOz: json.hydrationOz,
       sleepScore: json.sleepScore,
       sourceMode: 'http-daemon',
@@ -162,16 +175,52 @@ async function loadSnapshot(ctx: TenantConnectorContext): Promise<FitDjinnSnapsh
   return null;
 }
 
+async function getScaleReading(ctx: TenantConnectorContext): Promise<Record<string, unknown>> {
+  const res = await fetchDaemon(ctx, '/api/v1/scale/reading').catch(() => null);
+  if (!res?.ok) {
+    return {
+      ok: false,
+      localOnly: true,
+      action: 'fitdjinn-get-scale-reading',
+      active: false,
+      reading: null,
+      reason: 'FitDjinn local scale cache is unreachable or no kitchen scale reading is active.',
+    };
+  }
+  const json = (await res.json().catch(() => ({}))) as {
+    active?: boolean;
+    ageSeconds?: number;
+    reading?: FitDjinnScaleReading | null;
+  };
+  return {
+    ok: true,
+    localOnly: true,
+    action: 'fitdjinn-get-scale-reading',
+    active: Boolean(json.active && json.reading),
+    ageSeconds: typeof json.ageSeconds === 'number' ? json.ageSeconds : null,
+    reading: json.reading ?? null,
+  };
+}
+
 async function logFood(
   ctx: TenantConnectorContext,
   args: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
   const id = `fd_${crypto.randomBytes(6).toString('hex')}`;
   const now = ctx.now ?? new Date();
-  const entry = {
+  const useScale = Boolean(args.useScale);
+  const entry: {
+    id: string;
+    name: string;
+    grams: number | null;
+    kcal: number;
+    protein: number;
+    carbs: number;
+    fat: number;
+  } = {
     id,
     name: String(args.name || 'Meal').slice(0, 120),
-    grams: args.grams !== undefined ? Number(args.grams) : null,
+    grams: args.grams !== undefined && args.grams !== null ? Number(args.grams) : null,
     kcal: Number(args.kcal ?? 0),
     protein: Number(args.protein ?? 0),
     carbs: Number(args.carbs ?? 0),
@@ -197,12 +246,72 @@ async function logFood(
   }
   const daemonRes = await fetchDaemon(ctx, '/api/v1/food', {
     method: 'POST',
-    body: JSON.stringify(entry),
+    body: JSON.stringify({ ...entry, useScale }),
   }).catch(() => null);
   if (!db && !daemonRes?.ok) {
     throw new Error('FitDjinn has neither a local SQLite DB nor a reachable local apiUrl.');
   }
-  return { ok: true, localOnly: true, action: 'fitdjinn-log-food', entry, syncedDaemon: Boolean(daemonRes?.ok) };
+
+  let resolvedFromScale = false;
+  let dailySummary: Record<string, unknown> | undefined;
+  if (daemonRes?.ok) {
+    const daemonJson = (await daemonRes.json().catch(() => null)) as {
+      resolvedFromScale?: boolean;
+      entry?: Partial<typeof entry>;
+      dailySummary?: Record<string, unknown>;
+    } | null;
+    if (daemonJson) {
+      resolvedFromScale = Boolean(daemonJson.resolvedFromScale);
+      dailySummary = daemonJson.dailySummary;
+      const resolved = daemonJson.entry;
+      if (resolved && typeof resolved === 'object') {
+        if (typeof resolved.name === 'string' && resolved.name.trim()) {
+          entry.name = resolved.name.trim().slice(0, 120);
+        }
+        if (typeof resolved.grams === 'number' && Number.isFinite(resolved.grams)) {
+          entry.grams = resolved.grams;
+        }
+        if (typeof resolved.kcal === 'number' && Number.isFinite(resolved.kcal)) {
+          entry.kcal = resolved.kcal;
+        }
+        if (typeof resolved.protein === 'number' && Number.isFinite(resolved.protein)) {
+          entry.protein = resolved.protein;
+        }
+        if (typeof resolved.carbs === 'number' && Number.isFinite(resolved.carbs)) {
+          entry.carbs = resolved.carbs;
+        }
+        if (typeof resolved.fat === 'number' && Number.isFinite(resolved.fat)) {
+          entry.fat = resolved.fat;
+        }
+        if (db) {
+          db.prepare(
+            `UPDATE fitdjinn_logs
+                SET name = ?, grams = ?, kcal = ?, protein_g = ?, carbs_g = ?, fat_g = ?
+              WHERE id = ? AND tenant_id = ?`
+          ).run(
+            entry.name,
+            entry.grams,
+            entry.kcal,
+            entry.protein,
+            entry.carbs,
+            entry.fat,
+            id,
+            ctx.tenantId.toLowerCase()
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    localOnly: true,
+    action: 'fitdjinn-log-food',
+    entry,
+    resolvedFromScale,
+    ...(dailySummary ? { dailySummary } : {}),
+    syncedDaemon: Boolean(daemonRes?.ok),
+  };
 }
 
 async function logWeight(
@@ -327,12 +436,17 @@ export const fitDjinnPlugin: EluvixCapabilityPlugin = {
       };
     }
     const proteinGap = Math.max(0, snap.proteinTargetGrams - snap.proteinGrams);
+    const deltas: string[] = [];
+    if (snap.weightLbs) deltas.push(`Scale weight: ${snap.weightLbs} lb`);
+    if (snap.activeScaleGrams && snap.activeScaleGrams > 0) {
+      deltas.push(`Kitchen scale: ${snap.activeScaleGrams} g settled`);
+    }
     return {
       connectorId: 'fitdjinn',
       domain: 'health',
       status: 'ok',
       headline: `FitDjinn (local-only): ${snap.kcalLogged}/${snap.kcalTarget} kcal · ${snap.proteinGrams}/${snap.proteinTargetGrams}g protein.`,
-      deltas: snap.weightLbs ? [`Scale weight: ${snap.weightLbs} lb`] : [],
+      deltas,
       blockers: [],
       nextActions: proteinGap >= 40 ? [`Protein gap: ${proteinGap}g remaining before dinner.`] : [],
       asOf,
@@ -369,7 +483,8 @@ export const fitDjinnPlugin: EluvixCapabilityPlugin = {
   tools: [
     {
       name: 'fitdjinn_log_food',
-      description: 'Log a weighed food or meal entry locally (autonomous/voice allowed).',
+      description:
+        'Log a weighed food or meal entry locally (autonomous/voice allowed; omit kcal/grams or set useScale=true to resolve weight from paired Bluetooth kitchen scale).',
       parameters: {
         type: 'object',
         properties: {
@@ -379,13 +494,29 @@ export const fitDjinnPlugin: EluvixCapabilityPlugin = {
           protein: { type: 'number' },
           carbs: { type: 'number' },
           fat: { type: 'number' },
+          useScale: {
+            type: 'boolean',
+            description: 'Use live settled gram weight from the paired Bluetooth kitchen scale.',
+          },
         },
-        required: ['name', 'kcal'],
+        required: ['name'],
       },
       approval: 'none',
       actionKind: 'fitdjinn-log-food',
       destructiveHint: false,
       execute: async (args, ctx) => logFood(ctx, args),
+    },
+    {
+      name: 'fitdjinn_get_scale_reading',
+      description: 'Read the active settled gram weight from the paired Bluetooth kitchen scale.',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+      approval: 'none',
+      actionKind: 'fitdjinn-get-scale-reading',
+      destructiveHint: false,
+      execute: async (_args, ctx) => getScaleReading(ctx),
     },
     {
       name: 'fitdjinn_log_weight',
