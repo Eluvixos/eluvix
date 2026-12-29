@@ -143,4 +143,53 @@ describe('FitDjinn 03-fitdjinn BLE Kitchen Scale & Voice Bridge', () => {
       fat_g: 6.6,
     });
   });
+
+  it('forwards Bearer apiToken, filters unsettled scale readings by default, and rejects offline omitted-kcal drift', async () => {
+    const seenAuth: string[] = [];
+    const fetchUnsettled: typeof fetch = async (input, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenAuth.push(headers.Authorization ?? '');
+      if (String(input).endsWith('/api/v1/scale/reading')) {
+        return new Response(
+          JSON.stringify({
+            active: true,
+            ageSeconds: 1,
+            reading: { grams: 92.3, unit: 'g', settled: false, vendor: 'etekcity' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+    };
+
+    const ctx = {
+      tenantId: 'josh',
+      principalId: 'principal:josh',
+      db,
+      config: { apiUrl: 'http://127.0.0.1:3000', apiToken: 'fd_local_bridge_secret' },
+      fetchImpl: fetchUnsettled,
+      now: new Date('2026-12-29T03:45:00.000Z'),
+    };
+
+    const scaleTool = fitDjinnPlugin.tools.find((t) => t.name === 'fitdjinn_get_scale_reading')!;
+    const unsettledRes = (await scaleTool.execute({}, ctx as any)) as any;
+    expect(seenAuth[0]).toBe('Bearer fd_local_bridge_secret');
+    expect(unsettledRes.ok).toBe(true);
+    expect(unsettledRes.active).toBe(false);
+    expect(unsettledRes.settled).toBe(false);
+    expect(unsettledRes.measuring).toBe(true);
+    expect(unsettledRes.reading).toBeNull();
+
+    const diagRes = (await scaleTool.execute({ includeUnsettled: true }, ctx as any)) as any;
+    expect(diagRes.active).toBe(true);
+    expect(diagRes.reading.grams).toBe(92.3);
+
+    const logFoodTool = fitDjinnPlugin.tools.find((t) => t.name === 'fitdjinn_log_food')!;
+    await expect(logFoodTool.execute({ name: 'jasmine rice', useScale: true }, ctx as any)).rejects.toThrow(
+      /HTTP 401|configure config\.apiToken/
+    );
+
+    const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM fitdjinn_logs WHERE tenant_id = ?').get('josh') as any;
+    expect(Number(countRow.cnt)).toBe(0);
+  });
 });
