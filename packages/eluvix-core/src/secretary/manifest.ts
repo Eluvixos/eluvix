@@ -264,6 +264,7 @@ export const SCOPE_TEMPLATES: Record<string, ScopeTemplate> = {
       { source: 'paperclip', access: 'read', domain: 'companies', requiredDomain: 'companies' },
       { source: 'github', access: 'read', domain: 'code', requiredDomain: 'code' },
       { source: 'openproject', access: 'read', domain: 'projects', requiredDomain: 'projects' },
+      { source: 'nonplayer', access: 'read', domain: 'projects', requiredDomain: 'projects' },
       { source: 'delegation', access: 'read', requiredScope: 'delegate' },
       { source: 'calendar', access: 'read', requiredScope: 'calendar' },
       { source: 'memory', access: 'read' },
@@ -287,6 +288,17 @@ export const SCOPE_TEMPLATES: Record<string, ScopeTemplate> = {
       { tool: 'openproject_create_work_package', maxCalls: 10, approval: 'tap' },
       { tool: 'vault_append_daily_note', maxCalls: 20, approval: 'none', requiredScope: 'memory' },
       { tool: 'vault_propose_doc_patch', maxCalls: 10, approval: 'tap', requiredScope: 'memory' },
+      { tool: 'nonplayer_get_context', maxCalls: 15, approval: 'none' },
+      { tool: 'nonplayer_read_record', maxCalls: 25, approval: 'none' },
+      { tool: 'nonplayer_search_records', maxCalls: 25, approval: 'none' },
+      { tool: 'nonplayer_save_draft', maxCalls: 20, approval: 'none' },
+      { tool: 'nonplayer_run_session', maxCalls: 20, approval: 'none' },
+      { tool: 'nonplayer_check_inbox', maxCalls: 15, approval: 'none' },
+      { tool: 'nonplayer_read_public_agent', maxCalls: 20, approval: 'none' },
+      { tool: 'nonplayer_publish_document', maxCalls: 5, approval: 'tap' },
+      { tool: 'nonplayer_set_visibility', maxCalls: 5, approval: 'tap' },
+      { tool: 'nonplayer_send_message', maxCalls: 10, approval: 'tap' },
+      { tool: 'nonplayer_delete_record', maxCalls: 5, approval: 'tap' },
       { tool: 'work_order_dispatch', maxCalls: 10, approval: 'voice', requiredScope: 'delegate' },
       { tool: 'work_order_list', maxCalls: 20, approval: 'none', requiredScope: 'delegate' },
       ...APPROVAL_TOOLS,
@@ -395,6 +407,7 @@ export const SCOPE_TEMPLATES: Record<string, ScopeTemplate> = {
       { source: 'paperclip', access: 'read', domain: 'companies', requiredDomain: 'companies' },
       { source: 'github', access: 'read', domain: 'code', requiredDomain: 'code' },
       { source: 'openproject', access: 'read', domain: 'projects', requiredDomain: 'projects' },
+      { source: 'nonplayer', access: 'read', domain: 'projects', requiredDomain: 'projects' },
       { source: 'fitdjinn', access: 'read', domain: 'health', requiredDomain: 'health' },
       { source: 'boltbooks', access: 'read', domain: 'finance', requiredDomain: 'finance' },
       { source: 'bokbot', access: 'read', domain: 'farm', requiredDomain: 'farm' },
@@ -482,7 +495,7 @@ export function inferVoiceTurnScope(input: {
 
   if (
     scopes.has('projects') &&
-    /\b(project|projects|openproject|ticket|issue|bug|sprint|milestone|pr|pull request|commit|deploy|work order|paperclip|multica|repo|repository|build|ci|vault|obsidian|markdown)\b/i.test(text)
+    /\b(project|projects|openproject|ticket|issue|bug|sprint|milestone|pr|pull request|commit|deploy|work order|paperclip|multica|repo|repository|build|ci|vault|obsidian|markdown|nonplayer)\b/i.test(text)
   ) {
     return 'projects';
   }

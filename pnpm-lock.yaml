@@ -40,6 +40,9 @@ importers:
       '@eluvixos/plugin-matrix':
         specifier: workspace:*
         version: link:../../plugins/05-matrix
+      '@eluvixos/plugin-nonplayer':
+        specifier: workspace:*
+        version: link:../../plugins/08-nonplayer
       '@eluvixos/plugin-openproject':
         specifier: workspace:*
         version: link:../../plugins/04-openproject
@@ -210,6 +213,22 @@ importers:
         version: 5.9.3
 
   plugins/07-email-inbox:
+    dependencies:
+      '@eluvixos/eluvix-core':
+        specifier: workspace:*
+        version: link:../../packages/eluvix-core
+      '@eluvixos/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
+  plugins/08-nonplayer:
     dependencies:
       '@eluvixos/eluvix-core':
         specifier: workspace:*

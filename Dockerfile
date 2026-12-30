@@ -21,6 +21,7 @@ COPY plugins/04-openproject/package.json ./plugins/04-openproject/package.json
 COPY plugins/05-matrix/package.json ./plugins/05-matrix/package.json
 COPY plugins/06-markdown-vault/package.json ./plugins/06-markdown-vault/package.json
 COPY plugins/07-email-inbox/package.json ./plugins/07-email-inbox/package.json
+COPY plugins/08-nonplayer/package.json ./plugins/08-nonplayer/package.json
 COPY apps/web/package.json ./apps/web/package.json
 COPY apps/watchtalk-protocol/package.json ./apps/watchtalk-protocol/package.json
 

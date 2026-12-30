@@ -50,6 +50,7 @@ export const DAY_ONE_TENANT_SPECS: TenantBootstrapSpec[] = [
       'matrix',
       'markdown-vault',
       'email-inbox',
+      'nonplayer',
     ],
     dailyCloudQuotaUsd: 15.0,
     principalScopes: ['*'],

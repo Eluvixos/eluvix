@@ -16,7 +16,7 @@
 - `packages/eluvix-core` (`@eluvixos/eluvix-core`) — Executive SQLite (`eluvix-brain.db`), multi-tenant directory (`eluvix-directory.db`), AES-256-GCM envelope vaults, Postgres 17 + `pgvector` RLS adapter, OIDC/WebAuthn auth, `executeExecutiveTurn()` ReAct runtime, Float32 RRF embeddings, anti-fatigue policy engine, 4-tier `OrchestrationBus`, and `:3591` voice mux.
 - `packages/plugin-sdk` (`@eluvixos/plugin-sdk`) — `EluvixCapabilityPlugin` SDK, `PluginRegistry`, and scope-jailed `McpCapabilityAdapter`.
 - `packages/client-sdk` (`@eluvixos/client-sdk`) — Browser/Mobile/Watch-safe typed REST + SSE client (zero `node:*` imports).
-- `plugins/01-eluvixos-vigilante` .. `plugins/07-email-inbox` — Ordered 7 first-party capability plugins.
+- `plugins/01-eluvixos-vigilante` .. `plugins/08-nonplayer` — Ordered 8 first-party capability plugins (including the zero-secret DLP-enforced Nonplayer `@eluvix` MCP adapter).
 - `apps/web` — Next.js 16 `:3590` server (`server.mjs`), Role-Adaptive Cockpit (`josh`, `mom`, `jvl`), Mobile Quick Dashboard PWA (`/mobile`), and 34 `/api/v1/*` routes, including Phase 8 WatchTalk pairing (`/api/v1/auth/pair/*`) and watch gateway introspection/complications (`/api/v1/watch/*`).
 - `apps/watchtalk-protocol` — AsyncAPI spec, TypeScript reference client, Wear OS Kotlin/Compose & watchOS SwiftUI bindings.
 
@@ -25,8 +25,9 @@
 ```bash
 pnpm install
 pnpm build
-pnpm eluvix-admin   # Seeds josh, mom, jvl, encrypted vaults & bridge:family-calendar
-pnpm test           # Runs all canary & golden eval suites
+pnpm eluvix-admin       # Seeds josh, mom, jvl, encrypted vaults & bridge:family-calendar
+pnpm nonplayer:onboard  # Registers/seeds the @eluvix Nonplayer public profile (--register/--seed/--publish/--status)
+pnpm test               # Runs all canary & golden eval suites
 ```
 
 ## Verification Suite

@@ -100,6 +100,7 @@ if (process.env.ELUVIX_ENABLE_REALTIME !== '0') {
       { default: matrixPlugin },
       { default: markdownVaultPlugin },
       { default: emailInboxPlugin },
+      { default: nonplayerPlugin },
     ] = await Promise.all([
       import('@eluvixos/eluvix-core'),
       import('@eluvixos/plugin-eluvixos-vigilante'),
@@ -109,6 +110,7 @@ if (process.env.ELUVIX_ENABLE_REALTIME !== '0') {
       import('@eluvixos/plugin-matrix'),
       import('@eluvixos/plugin-markdown-vault'),
       import('@eluvixos/plugin-email-inbox'),
+      import('@eluvixos/plugin-nonplayer'),
     ]);
     if (typeof core.attachVoiceMuxServer === 'function') {
       const rtHttps = createHttpsServer({ key: tlsCreds.key, cert: tlsCreds.cert });
@@ -123,6 +125,7 @@ if (process.env.ELUVIX_ENABLE_REALTIME !== '0') {
                 matrixPlugin,
                 markdownVaultPlugin,
                 emailInboxPlugin,
+                nonplayerPlugin,
               ],
             })
           : undefined;

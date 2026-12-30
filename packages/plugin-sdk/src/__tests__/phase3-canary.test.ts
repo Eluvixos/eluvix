@@ -128,5 +128,8 @@ describe('Phase 3 Canary Gate — Plugin SDK, AlertCorrelator & MCP Jail', () =>
     expect(output.redacted).toBe(true);
     expect(output.output).not.toContain('sk-proj-1234567890abcdefghijklmnop');
     expect(redactMcpSecrets('ghp_abcdefghijklmnopqrstuvwxyz012345').redacted).toBe(true);
+    expect(redactMcpSecrets('npk_abcdef1234567890').redacted).toBe(true);
+    expect(redactMcpSecrets('npi_abcdef1234567890').redacted).toBe(true);
+    expect(redactMcpSecrets('elxenc:v1:YWJjZGVmZ2hpamts').redacted).toBe(true);
   });
 });

@@ -8,6 +8,7 @@
     "build": "pnpm -r --filter './packages/*' build && pnpm -r --filter './plugins/*' build && pnpm -r --filter './apps/*' build",
     "test": "pnpm -r --if-present test",
     "dev": "pnpm --filter @eluvixos/eluvix-core build && pnpm --filter @eluvixos/web dev",
-    "eluvix-admin": "node --experimental-strip-types scripts/bootstrap-tenants.ts"
+    "eluvix-admin": "node --experimental-strip-types scripts/bootstrap-tenants.ts",
+    "nonplayer:onboard": "node --experimental-strip-types scripts/nonplayer-onboard.ts"
   }
 }

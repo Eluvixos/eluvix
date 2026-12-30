@@ -17,6 +17,7 @@
     "@eluvixos/plugin-fitdjinn": "workspace:*",
     "@eluvixos/plugin-markdown-vault": "workspace:*",
     "@eluvixos/plugin-matrix": "workspace:*",
+    "@eluvixos/plugin-nonplayer": "workspace:*",
     "@eluvixos/plugin-openproject": "workspace:*",
     "@eluvixos/plugin-sdk": "workspace:*",
     "next": "^16.0.0",

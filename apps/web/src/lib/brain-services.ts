@@ -41,6 +41,7 @@ import openProjectPlugin from '@eluvixos/plugin-openproject';
 import matrixPlugin from '@eluvixos/plugin-matrix';
 import markdownVaultPlugin from '@eluvixos/plugin-markdown-vault';
 import emailInboxPlugin from '@eluvixos/plugin-email-inbox';
+import nonplayerPlugin from '@eluvixos/plugin-nonplayer';
 
 export interface TenantServices {
   tenantId: string;
@@ -87,6 +88,7 @@ function createGlobalRegistry(): PluginRegistry {
   registry.register(matrixPlugin);
   registry.register(markdownVaultPlugin);
   registry.register(emailInboxPlugin);
+  registry.register(nonplayerPlugin);
   return registry;
 }
 

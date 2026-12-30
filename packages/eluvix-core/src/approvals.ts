@@ -52,6 +52,10 @@ export const NEVER_VOICE_KINDS = new Set([
   'matrix-post-shared-room',
   'vault-propose-doc-patch',
   'fitdjinn-adjust-macro-targets',
+  'nonplayer-publish-document',
+  'nonplayer-set-visibility',
+  'nonplayer-send-message',
+  'nonplayer-delete-record',
 ]);
 
 const HARD_MANDATE_BLOCKED_KINDS = new Set([
@@ -62,6 +66,9 @@ const HARD_MANDATE_BLOCKED_KINDS = new Set([
   'deploy',
   'delete',
   'eluvixos-revert-last-good',
+  'nonplayer-publish-document',
+  'nonplayer-set-visibility',
+  'nonplayer-delete-record',
 ]);
 
 export interface ApprovalDecision {

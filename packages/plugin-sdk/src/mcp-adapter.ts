@@ -10,6 +10,7 @@
  * - Defaults mutating tools (`destructiveHint !== false`) to `prepare-and-tap` (`approval: 'tap'`).
  */
 import {
+  fetchWithPinnedDnsAndRedirects,
   projectSourceFields,
   validateUpstreamHttpEndpoint,
   type ConnectorSummary,
@@ -33,16 +34,21 @@ export interface McpAdapterConfig {
   domain?: string;
   defaultScope?: string;
   tools: McpToolDescriptor[];
+  resolveHeaders?: (ctx: TenantConnectorContext) => Promise<Record<string, string>> | Record<string, string>;
+  validateOutboundArgs?: (toolName: string, args: Record<string, unknown>, ctx: TenantConnectorContext) => void;
   invokeTool?: (toolName: string, args: Record<string, unknown>, ctx: TenantConnectorContext) => Promise<unknown>;
 }
 
 const SECRET_PATTERNS: Array<{ id: string; re: RegExp }> = [
+  { id: 'nonplayer-key', re: /\bnp[ki]_[A-Za-z0-9_-]{12,}/g },
   { id: 'openai-key', re: /\bsk-[A-Za-z0-9_-]{16,}/g },
   { id: 'eluvix-key', re: /\belx_[A-Za-z0-9_-]{12,}/g },
   { id: 'multica-pat', re: /\bmul_[A-Za-z0-9_-]{12,}/g },
   { id: 'github-pat', re: /\bgh[pousr]_[A-Za-z0-9_]{16,}/g },
+  { id: 'aws-access-key', re: /\bAKIA[0-9A-Z]{16}\b/g },
   { id: 'bearer-token', re: /\bBearer\s+[A-Za-z0-9._-]{20,}/gi },
   { id: 'private-key', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g },
+  { id: 'eluvix-envelope', re: /\belxenc:v1:[A-Za-z0-9+/=_-]{8,}/g },
 ];
 
 export function redactMcpSecrets(raw: string): { text: string; redacted: boolean; rules: string[] } {
@@ -71,6 +77,7 @@ export function createMcpCapabilityAdapter(cfg: McpAdapterConfig): EluvixCapabil
       approval: isMutating ? 'tap' : 'none',
       destructiveHint: isMutating,
       async execute(args, ctx) {
+        cfg.validateOutboundArgs?.(t.name, args, ctx);
         if (cfg.transport === 'streamable-http' && cfg.endpointUrl) {
           const valid = await validateUpstreamHttpEndpoint(cfg.endpointUrl, { allowLoopbackAndLan: false });
           if (!valid.ok) {
@@ -81,17 +88,29 @@ export function createMcpCapabilityAdapter(cfg: McpAdapterConfig): EluvixCapabil
           ? await cfg.invokeTool(t.name, args, ctx)
           : await (async () => {
               if (!cfg.endpointUrl) throw new Error(`MCP server '${safeServer}' missing endpointUrl`);
-              const fetchFn = ctx.fetchImpl ?? globalThis.fetch;
-              const res = await fetchFn(cfg.endpointUrl, {
+              const extraHeaders = (await cfg.resolveHeaders?.(ctx)) ?? {};
+              const init: RequestInit = {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'x-eluvix-hops': '1' },
+                headers: {
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json, text/event-stream',
+                  'x-eluvix-hops': '1',
+                  ...extraHeaders,
+                },
                 body: JSON.stringify({
                   jsonrpc: '2.0',
                   id: 1,
                   method: 'tools/call',
                   params: { name: t.name, arguments: args },
                 }),
-              });
+                signal: AbortSignal.timeout(15000),
+              };
+              const res = ctx.fetchImpl
+                ? await ctx.fetchImpl(cfg.endpointUrl, init)
+                : await fetchWithPinnedDnsAndRedirects(cfg.endpointUrl, {
+                    ...init,
+                    allowLoopbackAndLan: false,
+                  });
               return res.json();
             })();
 
