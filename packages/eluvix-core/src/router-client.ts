@@ -22,12 +22,15 @@ export interface EluvixRouterClientConfig {
   fetchImpl?: typeof fetch;
 }
 
+export type KvRoutingHint = 'lastkv-eligible' | 'full-kv-preferred';
+
 export interface RouterChatRequest {
   model?: string;
   messages: Array<{ role: string; content: string }>;
   persona?: string;
   manifest?: ScopeManifest;
   modelCeiling?: ModelCeiling;
+  kvHint?: KvRoutingHint;
   temperature?: number;
   max_tokens?: number;
   hops?: number;
@@ -45,6 +48,7 @@ export function buildRouterHeaders(input: {
   persona?: string;
   manifest?: ScopeManifest;
   modelCeiling?: ModelCeiling;
+  kvHint?: KvRoutingHint;
   hops?: number;
 }): Record<string, string> {
   const headers: Record<string, string> = {
@@ -60,6 +64,7 @@ export function buildRouterHeaders(input: {
   }
   const ceiling = input.modelCeiling ?? input.manifest?.modelCeiling;
   if (ceiling) headers['x-eluvix-model-ceiling'] = ceiling;
+  if (input.kvHint) headers['x-eluvix-kv-hint'] = input.kvHint;
   return headers;
 }
 
@@ -78,6 +83,7 @@ export async function callRouterChatCompletion(
     persona: req.persona ?? 'secretary',
     manifest: req.manifest,
     modelCeiling: req.modelCeiling,
+    kvHint: req.kvHint,
     hops: req.hops ?? cfg.hops,
   });
   return fetchFn(`${baseUrl}/api/v1/chat/completions`, {

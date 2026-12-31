@@ -34,7 +34,7 @@ import {
 } from '../approvals.js';
 import type { SqliteDb } from '../db.js';
 import { matchStandingMandate } from '../policy/standing-mandates.js';
-import { buildRouterHeaders, resolveRouterBaseUrl } from '../router-client.js';
+import { buildRouterHeaders, resolveRouterBaseUrl, type KvRoutingHint } from '../router-client.js';
 import { validateUpstreamHttpEndpoint } from '../ssrf-guard.js';
 
 export type StepTier = 'simple' | 'medium' | 'complex';
@@ -49,6 +49,8 @@ export type ExecutiveSseEvent =
   | { type: 'approval_card'; approval: Pick<PendingApproval, 'id' | 'kind' | 'title' | 'payloadHash' | 'status' | 'expiresAt'>; voiceApprovable: boolean }
   | { type: 'done'; rounds: number; text: string; prefixHash: string; effectiveModelCeiling: ModelCeiling };
 
+export const LASTKV_DONOR_BOUNDARY_CHARS = 4096; // ~1,024 tokens (16 x 256-char APC blocks)
+
 export interface CacheAlignedPrompt {
   /** Block 0: Immutable persona system prompt + static tool schema fingerprint. */
   block0Immutable: string;
@@ -56,10 +58,12 @@ export interface CacheAlignedPrompt {
   block1Slow: string;
   /** Block 2: Dynamic ranked episodic/live packets. */
   block2Dynamic: string;
-  /** Byte-stable cold prefix (`block0 + block1`) for PrefixRadixTree KV-cache reuse. */
+  /** Byte-stable cold prefix (`block0 + block1`), padded to 4,096-char LastKV donor boundary when >= 4,096 chars. */
   coldPrefix: string;
   /** SHA-256 hex digest prefix of `coldPrefix` (first 16 chars) for hit-rate telemetry. */
   prefixHash: string;
+  /** Number of donor-aligned characters in `coldPrefix` (multiple of 4,096 when >= 4,096). */
+  donorAlignedChars: number;
 }
 
 function sha256Prefix16(str: string): string {
@@ -172,13 +176,24 @@ export function formatCacheAlignedPrompt(input: {
 
   const block1Slow = slowPackets.length > 0 ? `<eluvix-memory-stable>\n${render(slowPackets)}\n</eluvix-memory-stable>` : '';
   const block2Dynamic = dynamicPackets.length > 0 ? `<eluvix-context-dynamic>\n${render(dynamicPackets)}\n</eluvix-context-dynamic>` : '';
-  const coldPrefix = [block0Immutable, block1Slow].filter(Boolean).join('\n\n');
+  const rawColdPrefix = [block0Immutable, block1Slow].filter(Boolean).join('\n\n');
+  let coldPrefix = rawColdPrefix;
+  let donorAlignedChars = 0;
+  if (rawColdPrefix.length >= LASTKV_DONOR_BOUNDARY_CHARS) {
+    const rem = rawColdPrefix.length % LASTKV_DONOR_BOUNDARY_CHARS;
+    if (rem !== 0) {
+      const padNeeded = LASTKV_DONOR_BOUNDARY_CHARS - rem;
+      coldPrefix = rawColdPrefix + '\n' + ' '.repeat(Math.max(0, padNeeded - 1));
+    }
+    donorAlignedChars = coldPrefix.length;
+  }
   return {
     block0Immutable,
     block1Slow,
     block2Dynamic,
     coldPrefix,
     prefixHash: sha256Prefix16(coldPrefix),
+    donorAlignedChars,
   };
 }
 
@@ -336,11 +351,19 @@ export async function executeExecutiveTurn(input: ExecutiveTurnInput): Promise<E
 
   for (let round = 1; round <= maxRounds; round++) {
     rounds = round;
+    const hasApprovalSensitiveTools = tools.some((t) => t.approval === 'tap' || t.approval === 'voice');
+    const kvHint: KvRoutingHint =
+      stagedApprovals.length > 0 || (hasApprovalSensitiveTools && prompt.donorAlignedChars < 16384)
+        ? 'full-kv-preferred'
+        : prompt.donorAlignedChars >= 16384
+          ? 'lastkv-eligible'
+          : 'full-kv-preferred';
     const headers = buildRouterHeaders({
       apiKey: input.routerApiKey,
       persona: 'secretary',
       manifest: input.manifest,
       modelCeiling: assembled.effectiveModelCeiling,
+      kvHint,
       hops: 0,
     });
     // The ScopeManifest is enforced locally in eluvix-brain; the separate
