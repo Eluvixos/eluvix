@@ -59,7 +59,13 @@ const httpServer = createHttpServer((req, res) => {
     );
     return;
   }
-  if (urlPath === '/api/health') {
+  // Plaintext probe paths only: bodies carry status booleans/reasons,
+  // never credentials or tenant data. /api/metrics stays TLS-only.
+  if (
+    urlPath === '/api/health' ||
+    urlPath === '/api/health/live' ||
+    urlPath === '/api/health/ready'
+  ) {
     const parsedUrl = parse(req.url || '/api/health', true);
     handle(req, res, parsedUrl);
     return;

@@ -6,6 +6,7 @@ import {
   listSharedScopeBridgesForTenant,
   loadManifestForOwner,
   mintScopeManifest,
+  secretaryCalendarConfigFromEnv,
   type AssemblerSource,
   type ExecutiveSseEvent,
   type ExecutiveTurnResult,
@@ -200,6 +201,7 @@ export function buildTenantTurnSourcesAndTools(input: {
         scopes: input.scopes,
         manifest,
         calendarService: services.calendarService,
+        calendarConfig: secretaryCalendarConfigFromEnv(),
         delegationService: services.delegationService,
         approvalService: services.approvalService,
         rememberPreference: async (pref) => {
