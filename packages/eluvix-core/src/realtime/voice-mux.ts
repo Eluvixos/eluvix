@@ -22,6 +22,7 @@ import {
   type ApprovalWriteAdapter,
 } from '../approvals.js';
 import { createCalendarService, createDbCalendarStore } from '../calendar.js';
+import { secretaryCalendarConfigFromEnv } from '../calendar-config.js';
 import { createDelegationService, createDbDelegationStore } from '../delegation.js';
 import { createDbManifestStore, inferVoiceTurnScope, mintScopeManifest } from '../secretary/manifest.js';
 import {
@@ -420,6 +421,7 @@ export function createBrainVoiceMuxHandlers(opts: {
             scopes: principalScopes,
             manifest,
             calendarService: rt.calendarService,
+            calendarConfig: secretaryCalendarConfigFromEnv(),
             delegationService: rt.delegationService,
             approvalService: rt.approvalService,
             getReport: async () => {

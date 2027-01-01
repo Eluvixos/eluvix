@@ -1,9 +1,14 @@
 import { NextResponse } from 'next/server';
 import {
   createConsolidatedReviewBundle,
+  dispatchHealthAlertIfTransition,
+  loadCalendarConfigFromEnv,
   runSecretaryMaintenanceTick,
+  syncCalDavCalendar,
+  syncIcsFeed,
 } from '@eluvixos/eluvix-core';
 import { requireBrainMemoryCaller } from '@/lib/brain-memory-routes';
+import { evaluateBrainHealth } from '@/lib/brain-health';
 
 export const dynamic = 'force-dynamic';
 
@@ -64,6 +69,58 @@ export async function POST(req: Request) {
     reviewBundleId = bundle.approval.id;
   }
 
+  // 2b. Due reminders (pending, due, not snoozed into the future) so a
+  // scheduler/watch poller can surface them; tick never auto-completes.
+  const nowMs = Date.now();
+  const dueReminders = svc.calendarService
+    .listReminders(caller.userId, { status: 'pending', limit: 200 })
+    .filter(
+      (r) =>
+        Date.parse(r.dueAt) <= nowMs &&
+        (!r.snoozedUntil || Date.parse(r.snoozedUntil) <= nowMs)
+    );
+
+  // 2c. External calendar sync: reported always, executed only when the
+  // operator configured feeds/CalDAV AND opted into sync-on-tick.
+  // Unconfigured is an honest partial, not a silent no-op success.
+  const calendarCfg = loadCalendarConfigFromEnv();
+  let calendarSync: Record<string, unknown> = {
+    configured: calendarCfg.configured,
+    problems: calendarCfg.problems,
+    ran: false,
+  };
+  if (calendarCfg.configured && calendarCfg.config.syncOnTick) {
+    const ics: unknown[] = [];
+    const errors: string[] = [];
+    for (const feed of calendarCfg.config.icsFeeds ?? []) {
+      if (feed.enabled === false) continue;
+      try {
+        ics.push(await syncIcsFeed(svc.calendarService, caller.userId, feed));
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+    let caldav: unknown = null;
+    if (calendarCfg.config.caldav?.enabled) {
+      try {
+        caldav = await syncCalDavCalendar(
+          svc.calendarService,
+          caller.userId,
+          calendarCfg.config.caldav,
+          { direction: 'pull' }
+        );
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+    calendarSync = { configured: true, problems: calendarCfg.problems, ran: true, ics, caldav, errors };
+  }
+
+  // 2d. Health transition alerting (webhooks + optional ntfy).
+  // Transition-only with cooldown; unconfigured destinations no-op.
+  const brainHealth = await evaluateBrainHealth();
+  const healthAlert = await dispatchHealthAlertIfTransition(brainHealth.evaluation);
+
   // 3. Best-effort background embedding indexing for recently captured memories.
   const embeddingsIndexed = await caller.core.indexPendingEmbeddings(caller.userId, undefined, 20).catch(() => 0);
 
@@ -73,6 +130,10 @@ export async function POST(req: Request) {
     triggerAlerts,
     workOrdersPolled: polled.polled,
     reviewBundleId,
+    dueReminders,
+    calendarSync,
+    health: brainHealth.evaluation,
+    healthAlert,
     embeddingsIndexed,
   });
 }
